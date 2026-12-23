@@ -26,9 +26,11 @@ documented in [ideas.md](ideas.md).
   roadmap in `docs/` (D8, D9). Done: "Document design decisions, eviction
   research, and plan"
   (I147c242a80aa6762df67b292956a3a62d84c9c73a4ad829613280b0da53558ec).
-- [ ] **1.4.** Implement 100%-safe eviction policies (`src/evict.rs`):
+- [x] **1.4.** Implement 100%-safe eviction policies (`src/evict.rs`):
   `Limits`, `Policy`, `SlotList<K>`, `NoEviction`, `Sieve`, and `Lru`, with
-  unit and randomized tests (D3, D8, D9).
+  unit and randomized tests (D3, D8, D9). Done: "Add safe eviction policies:
+  NoEviction, Sieve, and Lru"
+  (Ia74a000ac6e9816573955919f65ef370f52ab27ff9a7022fb59130571e54059e).
 - [ ] **1.5.** Implement 100%-safe `HashCache<K, S>` and `BTreeCache<K>`
   wrappers with full-slice and subslice reads, `Borrow<Q>` lookups, lazy
   kernel-reclamation removal, and documentation/examples (D3, D4, D5, D6, D9).

@@ -23,6 +23,7 @@ discardable-memory primitives on macOS and Windows. Priorities, in order:
 | --------------------------- | ------------------------------------------------- |
 | `Cargo.toml`                | Crate manifest (`mad-cache` library)              |
 | `src/lib.rs`                | Library root                                      |
+| `src/evict.rs`              | Safe eviction policies (`NoEviction`, `Sieve`, `Lru`) |
 | `src/sys.rs`                | Safe facade over OS discardable-memory backends   |
 | `src/sys/linux.rs`          | Linux `mmap` + `madvise(MADV_FREE)` backend       |
 | `docs/ideas.md`             | Design decisions, open questions, and ideas       |

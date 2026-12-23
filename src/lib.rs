@@ -20,6 +20,8 @@
 //! memory. Reads copy the requested subslice and verify that the backing pages
 //! were not reclaimed.
 
+mod evict;
 mod sys;
 
+pub use evict::{Limits, Policy};
 pub use sys::OutOfBounds;
