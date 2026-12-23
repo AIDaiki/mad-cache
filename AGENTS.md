@@ -19,16 +19,19 @@ discardable-memory primitives on macOS and Windows. Priorities, in order:
 
 ## Repository layout
 
-| Path               | Contents                                          |
-| ------------------ | ------------------------------------------------- |
-| `Cargo.toml`       | Crate manifest (`mad-cache` library)              |
-| `src/lib.rs`       | Library root                                      |
-| `src/sys.rs`       | Safe facade over OS discardable-memory backends   |
-| `src/sys/linux.rs` | Linux `mmap` + `madvise(MADV_FREE)` backend       |
-| `hooks/commit-msg` | Commit hook adding Change-Id lines for Gerrit     |
-| `README.md`        | User documentation                                |
-| `AGENTS.md`        | This file                                         |
-| `LICENSE`          | Apache License 2.0                                |
+| Path                        | Contents                                          |
+| --------------------------- | ------------------------------------------------- |
+| `Cargo.toml`                | Crate manifest (`mad-cache` library)              |
+| `src/lib.rs`                | Library root                                      |
+| `src/sys.rs`                | Safe facade over OS discardable-memory backends   |
+| `src/sys/linux.rs`          | Linux `mmap` + `madvise(MADV_FREE)` backend       |
+| `docs/ideas.md`             | Design decisions, open questions, and ideas       |
+| `docs/plan.md`              | Ordered development plan                          |
+| `docs/research/eviction.md` | Eviction strategy research behind D8 and D9       |
+| `hooks/commit-msg`          | Commit hook adding Change-Id lines for Gerrit     |
+| `README.md`                 | User documentation                                |
+| `AGENTS.md`                 | This file                                         |
+| `LICENSE`                   | Apache License 2.0                                |
 
 Keep this table up to date when adding files or modules.
 

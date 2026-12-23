@@ -1,0 +1,105 @@
+# Decisions, open questions and ideas
+
+This document tracks the design of `mad-cache` beyond the code: the decisions
+made so far, open questions, and ideas for future work. The order of work is
+planned in [plan.md](plan.md).
+
+## Maintaining this document
+
+* Every CL that makes a decision, answers a question, implements an idea, or
+  rejects one updates this document in the same CL.
+* Items have stable identifiers (`D1`, `Q1`, `OS-1`...), which are never
+  renumbered or reused.
+* Documents refer to commits by their subject and Change-Id, never by hash.
+
+## Decisions
+
+### Project and safety boundary
+
+* **D1.** `mad-cache` is an independent Rust library crate (edition 2024,
+  latest stable toolchain, Apache License 2.0) with minimal dependencies. Its
+  git repository uses SHA-256 object format.
+* **D2.** Work is split into small, self-contained CLs, each passing `cargo
+  fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`,
+  and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`.
+* **D3.** All `unsafe` code is isolated inside per-OS storage submodules under
+  `src/sys/` (`linux`, and later `macos` and `windows`), exposing a completely
+  safe API (`sys::Discardable`). `Cargo.toml` sets `unsafe_code = "deny"` and
+  `clippy::undocumented_unsafe_blocks = "deny"`; every safe module outside
+  `src/sys/` starts with `#![forbid(unsafe_code)]`.
+
+### Data model and OS storage
+
+* **D4.** Version `0.1.0` caches raw `u8` slices keyed by generic user types,
+  providing both `HashMap`-based (`HashCache`) and `BTreeMap`-based
+  (`BTreeCache`) variants. Conversion of arbitrary typed values to/from bytes
+  is out of scope for `0.1.0`.
+* **D5.** Empty (0-byte) slices succeed without making any OS mapping call;
+  1-byte and partial-page slices allocate one page cleanly without panicking.
+  Whether a slice is large enough to justify `mmap`/`madvise` is the caller's
+  choice.
+* **D6.** Reads support arbitrary subslices copied into a caller-provided
+  buffer (`&mut [u8]`), touching and verifying only the pages covered by the
+  requested subslice. `sys::Discardable::read_range` takes `&mut self` so that
+  future macOS (`vm_purgable_control`) and Windows (`ReclaimVirtualMemory` /
+  `OfferVirtualMemory`) backends can transition page state without per-entry
+  locking.
+* **D7.** On Linux (`src/sys/linux.rs`), slices live in anonymous private
+  `mmap` regions advised with `MADV_FREE`. Runtime page size is obtained via
+  `sysconf(_SC_PAGESIZE)` and validated to be a power of two up to 64 KiB.
+  Each page stores a `u16` byte offset of one non-zero aligned `usize` word;
+  `0xffff` (impossible as an aligned word offset on pages up to 64 KiB) marks
+  an all-zero page, which skips writing physical frames on insert and needs no
+  verification on read. Reads copy first, issue an `AcqRel` memory fence, and
+  then volatile-read the sentinel word of every touched page. Tests simulate
+  reclamation with `madvise(..., MADV_DONTNEED)`.
+
+### Eviction and budgeting
+
+* **D8.** Provide three eviction policies via a runtime `#[non_exhaustive]`
+  `Policy` enum ([research/eviction.md](research/eviction.md)):
+  * `Policy::NoEviction`: entries leave only via explicit removal or detected
+    OS reclamation.
+  * `Policy::Sieve(Limits)`: NSDI '24 SIEVE algorithm — O(1) amortized,
+    single-bit hit update, quick demotion of one-hit scans, and clean handling
+    of variable-sized entries without sub-queue splits.
+  * `Policy::Lru(Limits)`: classic strict-O(1) LRU sharing the same safe
+    `u32`-indexed slab list (`SlotList<K>`) as SIEVE.
+* **D9.** Bounded policies accept `Limits { max_bytes: Option<usize>,
+  max_entries: Option<usize> }`. Bounding `max_entries` guards against OS
+  mapping limits such as Linux `vm.max_map_count` even when `max_bytes` is
+  unbounded. Byte limits charge `mapped_len.max(128)` so page-aligned slices
+  fit exact budgets while 0-byte entries cannot grow unboundedly. On `insert`,
+  an existing entry for the same key is removed first, oversized entries skip
+  caching without evicting existing items, and victims are evicted and unmapped
+  before mapping the replacement. Lazy kernel reclamation detected on `get`
+  unlinks the dead entry in O(1) (advancing the SIEVE hand if it pointed at
+  the dead slot).
+
+## Open questions
+
+* **Q1.** On macOS, should `src/sys/macos.rs` use Mach purgeable memory
+  (`vm_allocate(..., VM_FLAGS_PURGABLE)` + `vm_purgable_control`) or
+  `madvise(MADV_FREE_REUSABLE)` / `MADV_FREE_REUSE` with sentinels?
+  `vm_purgable_control` reports `VM_PURGABLE_EMPTY` explicitly without
+  sentinels, while `MADV_FREE_REUSABLE` avoids Mach-specific FFI. Needs manual
+  verification on macOS.
+* **Q2.** On Windows, should `src/sys/windows.rs` use `OfferVirtualMemory` /
+  `ReclaimVirtualMemory` (Windows 8.1+, explicit `ERROR_BUSY` detection and
+  `PAGE_NOACCESS` guard) or `VirtualAlloc(MEM_RESET)`? Needs manual
+  verification on Windows.
+
+## Ideas
+
+* **OS-1. macOS discardable-memory backend (`src/sys/macos.rs`).** Implement
+  the macOS platform module behind `sys::Discardable` and test on macOS
+  (resolves Q1).
+* **OS-2. Windows discardable-memory backend (`src/sys/windows.rs`).**
+  Implement the Windows platform module behind `sys::Discardable` and test on
+  Windows (resolves Q2).
+* **API-1. Optional typed-value wrappers (post-`0.1.0`).** Thin wrappers or
+  adapter traits for serializing/deserializing typed values on top of the raw
+  `u8` slice cache.
+* **EVICT-1. Additional policies if needed (post-`0.1.0`).** Because `Policy`
+  is `#[non_exhaustive]`, policies such as S3-FIFO or logical-byte accounting
+  can be added without breaking callers.
