@@ -54,6 +54,11 @@ const VM_PURGABLE_STATE_MASK: c_int = 3;
 const VM_PURGABLE_NONVOLATILE: c_int = 0;
 const VM_PURGABLE_VOLATILE: c_int = 1;
 const VM_PURGABLE_EMPTY: c_int = 2;
+/// Highest volatile group (`VM_VOLATILE_GROUP_7` = `7 << 8`): per Apple's
+/// `<mach/vm_purgable.h>`, every client is entitled to group 7 so its objects
+/// are not purged ahead of standard system caches in lower groups.
+const VM_VOLATILE_GROUP_7: c_int = 7 << 8;
+const VOLATILE_STATE: c_int = VM_PURGABLE_VOLATILE | VM_VOLATILE_GROUP_7;
 
 // SAFETY: These symbols are standard macOS `libSystem` / `libsystem_kernel`
 // Mach VM interfaces with stable C ABI defined in `<mach/mach_init.h>` and
@@ -221,7 +226,7 @@ impl Discardable {
             ptr::copy_nonoverlapping(data.as_ptr(), buf.ptr.as_ptr(), data.len());
         }
 
-        let mut state = VM_PURGABLE_VOLATILE;
+        let mut state = VOLATILE_STATE;
         // SAFETY: `address` is the base of the live purgeable VM object owned
         // by `buf`, and `&mut state` is a valid writable pointer.
         #[allow(unsafe_code)]
@@ -280,7 +285,7 @@ impl Discardable {
             ptr::copy_nonoverlapping(self.ptr.as_ptr().add(offset), dst.as_mut_ptr(), dst.len());
         }
 
-        let mut volatile = VM_PURGABLE_VOLATILE;
+        let mut volatile = VOLATILE_STATE;
         // SAFETY: `address` is still owned by `self` and valid.
         #[allow(unsafe_code)]
         let kr = unsafe {

@@ -74,11 +74,11 @@ pub mod linux {
 
 /// macOS discardable-memory cache backends.
 ///
-/// Both [`madvise`] (`madvise(..., MADV_FREE_REUSABLE)`) and [`mach`]
-/// (`mach_vm_allocate` + `mach_vm_purgable_control`) are always compiled and
-/// exported on macOS. The `macos-mach` Cargo feature (enabled by default)
-/// picks which implementation backs the crate-root [`crate::HashCache`] and
-/// [`crate::BTreeCache`] aliases.
+/// Both [`macos::madvise`] (`madvise(..., MADV_FREE_REUSABLE)`) and
+/// [`macos::mach`] (`mach_vm_allocate` + `mach_vm_purgable_control`) are
+/// always compiled and exported on macOS. The `macos-mach` Cargo feature
+/// (enabled by default) picks which implementation backs the crate-root
+/// [`crate::HashCache`] and [`crate::BTreeCache`] aliases.
 #[cfg(target_os = "macos")]
 pub mod macos {
     /// macOS `mmap` + `madvise(..., MADV_FREE_REUSABLE)` sentinel-verified

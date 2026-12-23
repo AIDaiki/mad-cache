@@ -135,18 +135,38 @@ fn bench_backend<B: Backend>(label: &str, cases: &[BenchCase]) {
         let d_ins = t0.elapsed();
 
         // 2. Full-slice reads (`get_into` reusing buffer).
+        // Do not panic if the OS legitimately reclaims volatile entries under
+        // memory pressure; report any purges and measure throughput on hits.
         let mut full_buf = Vec::with_capacity(c.slice_bytes);
+        let mut full_hits = 0usize;
+        let mut full_misses = 0usize;
         let t0 = Instant::now();
         for r in 0..c.full_reads {
             let key = r % c.entries;
-            assert!(cache.get_into(&key, &mut full_buf));
-            black_box(full_buf.as_slice());
+            if cache.get_into(&key, &mut full_buf) {
+                full_hits += 1;
+                black_box(full_buf.as_slice());
+            } else {
+                full_misses += 1;
+            }
         }
         let d_full = t0.elapsed();
+
+        // Refill any entries purged during the insert/full-read phases before
+        // measuring subslice reads.
+        if cache.len() < c.entries {
+            for i in 0..c.entries {
+                if !cache.contains_key(&i) {
+                    let _ = cache.insert(i, black_box(&nonzero));
+                }
+            }
+        }
 
         // 3. Subslice reads (`get_range_into` into fixed buffer).
         let mut sub_buf = vec![0u8; c.sub_bytes];
         let max_off = c.slice_bytes - c.sub_bytes;
+        let mut sub_hits = 0usize;
+        let mut sub_misses = 0usize;
         let t0 = Instant::now();
         for r in 0..c.sub_reads {
             let key = r % c.entries;
@@ -155,8 +175,16 @@ fn bench_backend<B: Backend>(label: &str, cases: &[BenchCase]) {
             } else {
                 (r.wrapping_mul(4096)) % (max_off + 1)
             };
-            assert_eq!(cache.get_range_into(&key, off, &mut sub_buf), Ok(true));
-            black_box(sub_buf.as_slice());
+            match cache.get_range_into(&key, off, &mut sub_buf) {
+                Ok(true) => {
+                    sub_hits += 1;
+                    black_box(sub_buf.as_slice());
+                }
+                Ok(false) => {
+                    sub_misses += 1;
+                }
+                Err(e) => panic!("unexpected OutOfBounds: {e}"),
+            }
         }
         let d_sub = t0.elapsed();
         drop(cache);
@@ -171,18 +199,27 @@ fn bench_backend<B: Backend>(label: &str, cases: &[BenchCase]) {
         let d_zero = t0.elapsed();
         drop(zero_cache);
 
+        let purge_note = if full_misses > 0 || sub_misses > 0 {
+            format!(
+                "  [OS purged: full={full_misses}/{}, sub={sub_misses}/{}]",
+                c.full_reads, c.sub_reads
+            )
+        } else {
+            String::new()
+        };
+
         println!(
-            "{:<8} | {:6.2} GiB/s ({:7.1}us) | {:6.2} GiB/s ({:7.1}us) | {:6.2} GiB/s ({:7.1}us) | {:3}K {:6.2}us ({:5.2}G/s)",
+            "{:<8} | {:6.2} GiB/s ({:7.1}us) | {:6.2} GiB/s ({:7.1}us) | {:6.2} GiB/s ({:7.1}us) | {:3}K {:6.2}us ({:5.2}G/s){purge_note}",
             c.name,
             gib_per_sec(c.entries * c.slice_bytes, d_ins),
             us_per_op(c.entries, d_ins),
             gib_per_sec(c.entries * c.slice_bytes, d_zero),
             us_per_op(c.entries, d_zero),
-            gib_per_sec(c.full_reads * c.slice_bytes, d_full),
-            us_per_op(c.full_reads, d_full),
+            gib_per_sec(full_hits * c.slice_bytes, d_full),
+            us_per_op(full_hits, d_full),
             c.sub_bytes / KIB,
-            us_per_op(c.sub_reads, d_sub),
-            gib_per_sec(c.sub_reads * c.sub_bytes, d_sub),
+            us_per_op(sub_hits, d_sub),
+            gib_per_sec(sub_hits * c.sub_bytes, d_sub),
         );
     }
 }
