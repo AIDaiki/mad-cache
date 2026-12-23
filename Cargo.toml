@@ -24,6 +24,15 @@ readme = "README.md"
 keywords = ["cache", "madvise", "mmap", "memory", "discardable"]
 categories = ["caching", "memory-management", "os"]
 
+[features]
+# On OSes with multiple discardable-memory backends, both implementations are
+# always compiled and exported under their OS submodules; feature flags pick
+# which implementation backs the crate-root `HashCache` / `BTreeCache` aliases.
+# Disable default features (`default-features = false`) to use the shared
+# sentinel-based backend (`madvise` / `MEM_RESET`) by default everywhere.
+default = ["macos-mach"]
+macos-mach = []
+
 [dependencies]
 
 [target.'cfg(unix)'.dependencies]

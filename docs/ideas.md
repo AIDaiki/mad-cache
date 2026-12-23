@@ -96,8 +96,8 @@ planned in [plan.md](plan.md).
   `src/sys/madvise.rs` across Linux `madvise(MADV_FREE)`, macOS
   `madvise(MADV_FREE_REUSABLE)`, and (later) Windows `VirtualAlloc(MEM_RESET)`
   with only tiny per-OS allocation/advisory/discard hooks. In addition, keep
-  OS-native purgeable/offer backends (`src/sys/macos/mach.rs` and later
-  `src/sys/windows/offer.rs`) so all five implementations remain available.
+  OS-native purgeable/offer backends (`src/sys/mach.rs` and later
+  `src/sys/win_offer.rs`) so all five implementations remain available.
   Export each platform's backends under its OS submodule (`linux::madvise`,
   `macos::madvise`, `macos::mach`, and later `windows::mem_reset`,
   `windows::offer`) via a sealed `Backend` trait and generic `HashCache` /

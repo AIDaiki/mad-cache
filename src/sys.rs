@@ -22,13 +22,15 @@
 use std::fmt;
 use std::io;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "macos")]
+pub(crate) mod mach;
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 pub(crate) mod madvise;
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 compile_error!(
-    "mad-cache currently supports Linux; macOS and Windows backends are \
-     implemented in separate commits"
+    "mad-cache currently supports Linux and macOS; Windows backends are \
+     planned in a follow-up commit"
 );
 
 /// Error returned when a requested subslice range exceeds the length of a
@@ -117,13 +119,13 @@ fn check_range(offset: usize, len: usize, slice_len: usize) -> Result<(), OutOfB
 
 /// Sentinel-verified `madvise` discardable-memory backend.
 ///
-/// Uses `madvise(..., MADV_FREE)` on Linux / Android (and
-/// `madvise(..., MADV_FREE_REUSABLE)` on macOS).
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// Uses `madvise(..., MADV_FREE)` on Linux / Android and
+/// `madvise(..., MADV_FREE_REUSABLE)` on macOS.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[derive(Debug)]
 pub struct Madvise(madvise::Discardable);
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 impl Madvise {
     /// Forces the OS to immediately discard a single backing page for testing.
     #[cfg(test)]
@@ -138,7 +140,7 @@ impl Madvise {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 impl sealed::Storage for Madvise {
     fn mapped_len_for(len: usize) -> io::Result<usize> {
         madvise::Discardable::mapped_len_for(len)
@@ -177,11 +179,78 @@ impl sealed::Storage for Madvise {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 impl Backend for Madvise {}
+
+/// macOS Mach purgeable virtual-memory backend (`mach_vm_allocate` +
+/// `mach_vm_purgable_control`).
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+pub struct Mach(mach::Discardable);
+
+#[cfg(target_os = "macos")]
+impl Mach {
+    /// Returns the runtime OS page size used for this mapping.
+    #[cfg(test)]
+    pub(crate) fn page_size(&self) -> usize {
+        self.0.page_size()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl sealed::Storage for Mach {
+    fn mapped_len_for(len: usize) -> io::Result<usize> {
+        mach::Discardable::mapped_len_for(len)
+    }
+
+    fn new(data: &[u8]) -> io::Result<Self> {
+        mach::Discardable::new(data).map(Self)
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn mapped_len(&self) -> usize {
+        self.0.mapped_len()
+    }
+
+    fn read_range(&mut self, offset: usize, dst: &mut [u8]) -> Result<bool, OutOfBounds> {
+        check_range(offset, dst.len(), self.0.len())?;
+        Ok(self.0.read_range_checked(offset, dst))
+    }
+
+    fn read_all(&mut self) -> Option<Vec<u8>> {
+        let len = self.0.len();
+        let mut out = vec![0u8; len];
+        if self.0.read_range_checked(0, &mut out) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    fn force_discard(&mut self) {
+        self.0.force_discard();
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Backend for Mach {}
 
 /// Platform-default discardable-memory backend.
 #[cfg(any(target_os = "linux", target_os = "android"))]
+pub type DefaultBackend = Madvise;
+
+/// Platform-default discardable-memory backend on macOS (selected by the
+/// `macos-mach` feature flag).
+#[cfg(all(target_os = "macos", feature = "macos-mach"))]
+pub type DefaultBackend = Mach;
+
+/// Platform-default discardable-memory backend on macOS when `macos-mach` is
+/// disabled.
+#[cfg(all(target_os = "macos", not(feature = "macos-mach")))]
 pub type DefaultBackend = Madvise;
 
 #[cfg(test)]
@@ -189,9 +258,8 @@ mod tests {
     use super::sealed::Storage;
     use super::*;
 
-    #[test]
-    fn read_range_rejects_out_of_bounds_and_overflow() {
-        let mut d = Madvise::new(&[1, 2, 3, 4]).unwrap();
+    fn run_storage_contract<B: Storage>(page_size_of: fn(&B) -> usize) {
+        let mut d = B::new(&[1, 2, 3, 4]).unwrap();
         let mut buf = [0u8; 2];
 
         assert_eq!(
@@ -220,27 +288,32 @@ mod tests {
                 slice_len: 4,
             })
         );
-    }
 
-    #[test]
-    fn mapped_len_for_matches_actual_mapping() {
-        assert_eq!(Madvise::mapped_len_for(0).unwrap(), 0);
-        let d = Madvise::new(&[1]).unwrap();
-        let ps = d.page_size();
-        assert_eq!(Madvise::mapped_len_for(1).unwrap(), ps);
-        assert_eq!(Madvise::mapped_len_for(ps).unwrap(), ps);
-        assert_eq!(Madvise::mapped_len_for(ps + 1).unwrap(), ps * 2);
-        assert!(Madvise::mapped_len_for(usize::MAX).is_err());
-    }
+        assert_eq!(B::mapped_len_for(0).unwrap(), 0);
+        let one = B::new(&[1]).unwrap();
+        let ps = page_size_of(&one);
+        assert_eq!(B::mapped_len_for(1).unwrap(), ps);
+        assert_eq!(B::mapped_len_for(ps).unwrap(), ps);
+        assert_eq!(B::mapped_len_for(ps + 1).unwrap(), ps * 2);
+        assert!(B::mapped_len_for(usize::MAX).is_err());
 
-    #[test]
-    fn read_all_returns_none_after_discard() {
-        let mut d = Madvise::new(b"hello discardable world").unwrap();
+        let mut d = B::new(b"hello discardable world").unwrap();
         assert_eq!(
             d.read_all().as_deref(),
             Some(b"hello discardable world".as_slice())
         );
         d.force_discard();
         assert_eq!(d.read_all(), None);
+    }
+
+    #[test]
+    fn madvise_storage_contract() {
+        run_storage_contract::<Madvise>(Madvise::page_size);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mach_storage_contract() {
+        run_storage_contract::<Mach>(Mach::page_size);
     }
 }

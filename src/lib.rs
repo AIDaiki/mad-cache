@@ -72,6 +72,50 @@ pub mod linux {
     }
 }
 
+/// macOS discardable-memory cache backends.
+///
+/// Both [`madvise`] (`madvise(..., MADV_FREE_REUSABLE)`) and [`mach`]
+/// (`mach_vm_allocate` + `mach_vm_purgable_control`) are always compiled and
+/// exported on macOS. The `macos-mach` Cargo feature (enabled by default)
+/// picks which implementation backs the crate-root [`crate::HashCache`] and
+/// [`crate::BTreeCache`] aliases.
+#[cfg(target_os = "macos")]
+pub mod macos {
+    /// macOS `mmap` + `madvise(..., MADV_FREE_REUSABLE)` sentinel-verified
+    /// backend.
+    pub mod madvise {
+        use std::collections::hash_map::RandomState;
+
+        /// Storage backend type for macOS `madvise(..., MADV_FREE_REUSABLE)`.
+        pub type Backend = crate::sys::Madvise;
+
+        /// [`HashMap`](std::collections::HashMap)-backed cache using macOS
+        /// `madvise(..., MADV_FREE_REUSABLE)`.
+        pub type HashCache<K, S = RandomState> = crate::cache::HashCache<K, S, Backend>;
+
+        /// [`BTreeMap`](std::collections::BTreeMap)-backed cache using macOS
+        /// `madvise(..., MADV_FREE_REUSABLE)`.
+        pub type BTreeCache<K> = crate::cache::BTreeCache<K, Backend>;
+    }
+
+    /// macOS Mach purgeable memory backend (`mach_vm_allocate` +
+    /// `mach_vm_purgable_control`).
+    pub mod mach {
+        use std::collections::hash_map::RandomState;
+
+        /// Storage backend type for macOS Mach purgeable memory.
+        pub type Backend = crate::sys::Mach;
+
+        /// [`HashMap`](std::collections::HashMap)-backed cache using macOS
+        /// Mach purgeable memory.
+        pub type HashCache<K, S = RandomState> = crate::cache::HashCache<K, S, Backend>;
+
+        /// [`BTreeMap`](std::collections::BTreeMap)-backed cache using macOS
+        /// Mach purgeable memory.
+        pub type BTreeCache<K> = crate::cache::BTreeCache<K, Backend>;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,6 +139,25 @@ mod tests {
             let mut lb = linux::madvise::BTreeCache::new(Policy::NoEviction);
             lb.insert(1u32, b"v").unwrap();
             assert_eq!(lb.get(&1).as_deref(), Some(b"v".as_slice()));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let mut mh = macos::madvise::HashCache::new(Policy::NoEviction);
+            mh.insert("k", b"v").unwrap();
+            assert_eq!(mh.get("k").as_deref(), Some(b"v".as_slice()));
+
+            let mut mb = macos::madvise::BTreeCache::new(Policy::NoEviction);
+            mb.insert(1u32, b"v").unwrap();
+            assert_eq!(mb.get(&1).as_deref(), Some(b"v".as_slice()));
+
+            let mut ph = macos::mach::HashCache::new(Policy::NoEviction);
+            ph.insert("k", b"v").unwrap();
+            assert_eq!(ph.get("k").as_deref(), Some(b"v".as_slice()));
+
+            let mut pb = macos::mach::BTreeCache::new(Policy::NoEviction);
+            pb.insert(1u32, b"v").unwrap();
+            assert_eq!(pb.get(&1).as_deref(), Some(b"v".as_slice()));
         }
     }
 }

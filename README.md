@@ -18,15 +18,27 @@ automatically under memory pressure.
   caller buffer or `Vec<u8>`, touching and verifying only the backing pages
   covered by that range. Full-slice `get` and reusable-buffer `get_into` are
   also provided.
-* **Copy, then verify (Linux).** Because `MADV_FREE` allows the kernel to
-  reclaim a page asynchronously (even mid-`memcpy`), reads copy the requested
-  bytes first, issue an `AcqRel` fence, and then volatile-read a per-page
-  non-zero aligned `usize` sentinel word. A `u16` offset of `0xffff` marks an
-  all-zero page, which requires no verification and allocates no physical frame
-  on insert. Page size is queried at runtime (up to 64 KiB).
+* **Copy, then verify (`madvise` / `MEM_RESET`).** On Linux
+  (`madvise(MADV_FREE)`), macOS (`madvise(MADV_FREE_REUSABLE)`), and (planned)
+  Windows (`VirtualAlloc(MEM_RESET)`), the shared `src/sys/madvise.rs` backend
+  copies the requested bytes first, issues an `AcqRel` fence, and then
+  volatile-reads a per-page non-zero aligned `usize` sentinel word. A `u16`
+  offset of `0xffff` marks an all-zero page, which requires no verification and
+  allocates no physical frame on insert. Page size is queried at runtime (up to
+  64 KiB, handling 4 KiB Intel and 16 KiB Apple Silicon pages).
+* **OS-native purgeable / offer backends.** On macOS, a Mach backend
+  (`mach_vm_allocate(..., VM_FLAGS_PURGABLE)` + `mach_vm_purgable_control`) is
+  also provided alongside `madvise(MADV_FREE_REUSABLE)`, with Windows
+  `OfferVirtualMemory`/`ReclaimVirtualMemory` planned similarly. Both macOS
+  backends are always exported under `mad_cache::macos::{madvise, mach}`; the
+  `macos-mach` Cargo feature (enabled by default) selects which backs the
+  crate-root `HashCache` / `BTreeCache` aliases. Disable default features
+  (`default-features = false`) to default to the shared sentinel backend
+  everywhere.
 * **Isolated `unsafe`.** `Cargo.toml` denies `unsafe_code` and undocumented
-  unsafe blocks; all `unsafe` OS calls live strictly inside `src/sys/<os>.rs`.
-  All book-keeping, map wrappers, and eviction algorithms (`src/cache.rs`,
+  unsafe blocks; all `unsafe` OS calls live strictly inside `src/sys/`
+  submodules (`madvise.rs`, `mach.rs`, and future Windows modules). All
+  book-keeping, map wrappers, and eviction algorithms (`src/cache.rs`,
   `src/evict.rs`) carry `#![forbid(unsafe_code)]`.
 * **Pluggable eviction policies.**
   * `Policy::NoEviction` — entries leave only via explicit removal or detected
@@ -94,9 +106,14 @@ the full measurements. For workloads with unbounded distinct keys, prefer
 
 ## Status
 
-`0.1.0` implements the Linux backend (`src/sys/linux.rs`), safe eviction
-policies, and `HashCache` / `BTreeCache`. macOS and Windows backends are
-planned as separate modules under `src/sys/`.
+`0.1.0` implements:
+* **Linux / Android:** `linux::madvise` (`MADV_FREE`), tested directly.
+* **macOS:** both `macos::madvise` (`MADV_FREE_REUSABLE`) and `macos::mach`
+  (`mach_vm_purgable_control`), ready for manual testing and benchmarking on
+  macOS (`cargo test`, `cargo test --no-default-features`, and
+  `cargo run --release --example bench_backends`).
+* **Windows:** planned (`windows::mem_reset` via `src/sys/madvise.rs` and
+  `windows::offer` via `OfferVirtualMemory`/`ReclaimVirtualMemory`).
 
 ## Building and testing
 

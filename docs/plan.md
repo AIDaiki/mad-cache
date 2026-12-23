@@ -49,14 +49,17 @@ documented in [ideas.md](ideas.md).
   `BTreeCache`, and export `linux::madvise` (D11). Done: "Extract shared
   sentinel backend into sys/madvise.rs"
   (If595cf1a5326a673f217da989bed794914c6a1abb9b6bf1058237ebcf8841d66).
-- [ ] **2.1.** macOS backends: `madvise(MADV_FREE_REUSABLE)` (via shared
+- [x] **2.1.** macOS backends: `madvise(MADV_FREE_REUSABLE)` (via shared
   `src/sys/madvise.rs`) and Mach `mach_vm_purgable_control`
-  (`src/sys/macos/mach.rs`), both exported under `mad_cache::macos::{madvise,
+  (`src/sys/mach.rs`), both exported under `mad_cache::macos::{madvise,
   mach}` with Cargo feature `macos-mach` picking the default, plus a
-  cross-backend benchmark example (Q1, D11, OS-1).
+  cross-backend benchmark example (Q1, D11, OS-1). Implemented: "Add macOS
+  madvise and Mach purgeable backends"
+  (I43cf9ab165cc761717405b32847e2106ae9a69e74d457232df5bcf4ac36965a4); pending
+  manual verification and benchmarking on macOS (Q1).
 - [ ] **2.2.** Windows backends: `VirtualAlloc(MEM_RESET)` (via shared
   `src/sys/madvise.rs`) and `OfferVirtualMemory` / `ReclaimVirtualMemory`
-  (`src/sys/windows/offer.rs`), both exported under `mad_cache::windows` with
+  (`src/sys/win_offer.rs`), both exported under `mad_cache::windows` with
   a Cargo feature picking the default (Q2, D11, OS-2).
 
 ## Revisions

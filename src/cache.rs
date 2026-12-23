@@ -1056,6 +1056,12 @@ mod tests {
         run_backend_suite::<Madvise>();
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mach_backend_passes_full_cache_suite() {
+        run_backend_suite::<crate::sys::Mach>();
+    }
+
     #[test]
     fn resolve_range_handles_all_bounds_without_panicking() {
         assert_eq!(resolve_range(.., 0), Ok((0, 0)));

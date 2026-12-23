@@ -117,7 +117,7 @@ fn os_alloc(mapped_len: usize) -> io::Result<NonNull<u8>> {
         .ok_or_else(|| io::Error::other("mmap succeeded with null pointer"))
 }
 
-/// Advises the OS that `ptr..ptr + mapped_len` may be lazily reclaimed.
+/// Advises Linux/Android that `ptr..ptr + mapped_len` may be lazily reclaimed.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn os_mark_discardable(ptr: NonNull<u8>, mapped_len: usize) -> io::Result<()> {
     // SAFETY: `ptr` is page-aligned and valid for `mapped_len` bytes of
@@ -128,6 +128,29 @@ fn os_mark_discardable(ptr: NonNull<u8>, mapped_len: usize) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Advises macOS that `ptr..ptr + mapped_len` may be lazily reclaimed and
+/// excluded from `phys_footprint` accounting (`MADV_FREE_REUSABLE`).
+///
+/// XNU may transiently return `EAGAIN` when the task's VM map lock is
+/// contended, so we retry while `errno == EAGAIN`.
+#[cfg(target_os = "macos")]
+fn os_mark_discardable(ptr: NonNull<u8>, mapped_len: usize) -> io::Result<()> {
+    loop {
+        // SAFETY: `ptr` is page-aligned and valid for `mapped_len` bytes of
+        // anonymous private memory.
+        #[allow(unsafe_code)]
+        let rc =
+            unsafe { libc::madvise(ptr.as_ptr().cast(), mapped_len, libc::MADV_FREE_REUSABLE) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EAGAIN) {
+            return Err(err);
+        }
+    }
 }
 
 /// Releases `ptr..ptr + mapped_len` back to the OS.
@@ -142,7 +165,7 @@ fn os_free(ptr: NonNull<u8>, mapped_len: usize) {
 }
 
 /// Immediately discards `ptr + byte_offset..ptr + byte_offset + len` to zeros
-/// for testing.
+/// on Linux/Android for testing.
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 fn os_force_discard_range(ptr: NonNull<u8>, byte_offset: usize, len: usize) {
     // SAFETY: `ptr + byte_offset` is page-aligned and
@@ -159,6 +182,37 @@ fn os_force_discard_range(ptr: NonNull<u8>, byte_offset: usize, len: usize) {
         rc,
         0,
         "madvise(MADV_DONTNEED) failed: {}",
+        io::Error::last_os_error()
+    );
+}
+
+/// Immediately replaces `ptr + byte_offset..ptr + byte_offset + len` with
+/// fresh zero-filled anonymous pages on macOS for testing.
+///
+/// Unlike Linux, macOS `MADV_DONTNEED` is advisory only and does not discard
+/// anonymous pages. `mmap(..., MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS)`
+/// atomically replaces the range with zero-fill-on-demand pages on all macOS
+/// versions.
+#[cfg(all(test, target_os = "macos"))]
+fn os_force_discard_range(ptr: NonNull<u8>, byte_offset: usize, len: usize) {
+    // SAFETY: `ptr + byte_offset` is page-aligned and
+    // `byte_offset + len <= mapped_len` within a live anonymous private
+    // mapping owned by `Discardable`.
+    #[allow(unsafe_code)]
+    let raw = unsafe {
+        libc::mmap(
+            ptr.as_ptr().add(byte_offset).cast(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(
+        raw,
+        libc::MAP_FAILED,
+        "mmap(MAP_FIXED) discard simulation failed: {}",
         io::Error::last_os_error()
     );
 }
