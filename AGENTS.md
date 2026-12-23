@@ -25,8 +25,8 @@ discardable-memory primitives on macOS and Windows. Priorities, in order:
 | `src/lib.rs`                         | Library root                                      |
 | `src/cache.rs`                       | Safe `HashCache` and `BTreeCache` wrappers        |
 | `src/evict.rs`                       | Safe eviction policies (`NoEviction`, `Sieve`, `Lru`) |
-| `src/sys.rs`                         | Safe facade over OS discardable-memory backends   |
-| `src/sys/linux.rs`                   | Linux `mmap` + `madvise(MADV_FREE)` backend       |
+| `src/sys.rs`                         | Safe facade, sealed `Backend` trait, and wrappers |
+| `src/sys/madvise.rs`                 | Shared sentinel-verified backend (`MADV_FREE` etc.) |
 | `examples/stress_256gib.rs`          | 256 GiB oversubscription stress test              |
 | `docs/ideas.md`                      | Design decisions, open questions, and ideas       |
 | `docs/plan.md`                       | Ordered development plan                          |

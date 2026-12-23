@@ -44,13 +44,26 @@ documented in [ideas.md](ideas.md).
 
 ## Phase 2: macOS and Windows backends
 
-- [ ] **2.1.** macOS backend (`src/sys/macos.rs`), verified manually on macOS
-  (Q1, OS-1).
-- [ ] **2.2.** Windows backend (`src/sys/windows.rs`), verified manually on
-  Windows (Q2, OS-2).
+- [x] **2.0.** Extract shared sentinel backend into `src/sys/madvise.rs`,
+  introduce sealed `Backend` trait and backend-generic `HashCache` /
+  `BTreeCache`, and export `linux::madvise` (D11). Done: "Extract shared
+  sentinel backend into sys/madvise.rs"
+  (If595cf1a5326a673f217da989bed794914c6a1abb9b6bf1058237ebcf8841d66).
+- [ ] **2.1.** macOS backends: `madvise(MADV_FREE_REUSABLE)` (via shared
+  `src/sys/madvise.rs`) and Mach `mach_vm_purgable_control`
+  (`src/sys/macos/mach.rs`), both exported under `mad_cache::macos::{madvise,
+  mach}` with Cargo feature `macos-mach` picking the default, plus a
+  cross-backend benchmark example (Q1, D11, OS-1).
+- [ ] **2.2.** Windows backends: `VirtualAlloc(MEM_RESET)` (via shared
+  `src/sys/madvise.rs`) and `OfferVirtualMemory` / `ReclaimVirtualMemory`
+  (`src/sys/windows/offer.rs`), both exported under `mad_cache::windows` with
+  a Cargo feature picking the default (Q2, D11, OS-2).
 
 ## Revisions
 
 * 2026-12-23: initial plan created for `mad-cache` `0.1.0`.
 * 2026-12-23: added and completed step 1.6 (256 GiB oversubscription stress
   test and Linux behavior documentation, D10).
+* 2026-12-23: added step 2.0 and updated steps 2.1/2.2 for D11 (shared
+  `src/sys/madvise.rs` plus dual macOS and Windows backends selectable by
+  submodule and feature flag).

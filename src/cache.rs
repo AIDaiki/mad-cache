@@ -26,12 +26,12 @@ use std::io;
 use std::ops::{Bound, RangeBounds};
 
 use crate::evict::{Evictor, Handle, Policy, entry_cost};
-use crate::sys::{Discardable, OutOfBounds};
+use crate::sys::{Backend, DefaultBackend, OutOfBounds};
 
 /// Stored entry inside a cache map: discardable payload plus eviction handle.
 #[derive(Debug)]
-struct Entry {
-    data: Discardable,
+struct Entry<B> {
+    data: B,
     handle: Handle,
 }
 
@@ -43,12 +43,12 @@ struct Stats {
 }
 
 impl Stats {
-    fn add(&mut self, data: &Discardable) {
+    fn add<B: Backend>(&mut self, data: &B) {
         self.logical_bytes += data.len();
         self.mapped_bytes += data.mapped_len();
     }
 
-    fn sub(&mut self, data: &Discardable) {
+    fn sub<B: Backend>(&mut self, data: &B) {
         self.logical_bytes -= data.len();
         self.mapped_bytes -= data.mapped_len();
     }
@@ -113,19 +113,23 @@ fn resolve_range<R: RangeBounds<usize>>(
 
 /// Unlinks `entry` from `evictor` and subtracts its byte counts from `stats`,
 /// then drops its OS mapping.
-fn drop_entry<K>(entry: Entry, evictor: &mut Evictor<K>, stats: &mut Stats) {
+fn drop_entry<K, B: Backend>(entry: Entry<B>, evictor: &mut Evictor<K>, stats: &mut Stats) {
     stats.sub(&entry.data);
     evictor.on_remove(entry.handle);
     drop(entry.data);
 }
 
-/// An OS-reclaimable byte-slice cache backed by [`HashMap`].
+/// An OS-reclaimable byte-slice cache backed by [`HashMap`] and storage
+/// backend `B`.
+///
+/// Most callers should use the platform-default alias [`crate::HashCache`] (or
+/// an explicit OS submodule alias such as `mad_cache::macos::mach::HashCache`
+/// or `mad_cache::macos::madvise::HashCache`).
 ///
 /// Keys and book-keeping metadata live in ordinary memory while cached byte
-/// slices live in discardable virtual memory (such as Linux
-/// `madvise(MADV_FREE)`). Reads copy the requested bytes and verify that the
-/// touched pages were not reclaimed by the OS; if reclamation is detected, the
-/// entry is lazily removed and a miss is reported.
+/// slices live in discardable virtual memory. Reads verify that the touched
+/// pages were not reclaimed by the OS; if reclamation is detected, the entry
+/// is lazily removed and a miss is reported.
 ///
 /// # Examples
 ///
@@ -143,13 +147,13 @@ fn drop_entry<K>(entry: Entry, evictor: &mut Evictor<K>, stats: &mut Stats) {
 /// assert_eq!(cache.get_range_into("greeting", 6, &mut buf), Ok(true));
 /// assert_eq!(&buf, b"world");
 /// ```
-pub struct HashCache<K, S = RandomState> {
-    map: HashMap<K, Entry, S>,
+pub struct HashCache<K, S = RandomState, B = DefaultBackend> {
+    map: HashMap<K, Entry<B>, S>,
     evictor: Evictor<K>,
     stats: Stats,
 }
 
-impl<K, S> fmt::Debug for HashCache<K, S> {
+impl<K, S, B> fmt::Debug for HashCache<K, S, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HashCache")
             .field("policy", &self.evictor.policy())
@@ -160,7 +164,7 @@ impl<K, S> fmt::Debug for HashCache<K, S> {
     }
 }
 
-impl<K> HashCache<K, RandomState> {
+impl<K, B: Backend> HashCache<K, RandomState, B> {
     /// Creates an empty cache governed by `policy`.
     pub fn new(policy: Policy) -> Self {
         Self::with_hasher(policy, RandomState::new())
@@ -173,7 +177,7 @@ impl<K> HashCache<K, RandomState> {
     }
 }
 
-impl<K, S> HashCache<K, S> {
+impl<K, S, B> HashCache<K, S, B> {
     /// Creates an empty cache governed by `policy` using the given
     /// `hash_builder`.
     pub fn with_hasher(policy: Policy, hash_builder: S) -> Self {
@@ -230,10 +234,11 @@ impl<K, S> HashCache<K, S> {
     }
 }
 
-impl<K, S> HashCache<K, S>
+impl<K, S, B> HashCache<K, S, B>
 where
     K: Eq + Hash,
     S: BuildHasher,
+    B: Backend,
 {
     /// Returns `true` if `key` is currently present in cache metadata.
     ///
@@ -282,7 +287,7 @@ where
             drop_entry(old, &mut self.evictor, &mut self.stats);
         }
 
-        let mapped_len = Discardable::mapped_len_for(data.len())?;
+        let mapped_len = B::mapped_len_for(data.len())?;
         let cost = entry_cost(mapped_len);
         if !self.evictor.can_fit(cost) {
             return Ok(false);
@@ -300,7 +305,7 @@ where
             }
         }
 
-        let stored = Discardable::new(data)?;
+        let stored = B::new(data)?;
         let handle = self.evictor.on_insert_with(cost, || key.clone())?;
         self.stats.add(&stored);
         self.map.insert(
@@ -461,6 +466,21 @@ where
     }
 
     #[cfg(test)]
+    fn check_invariants(&self) {
+        self.evictor.check_invariants();
+        let logical: usize = self.map.values().map(|e| e.data.len()).sum();
+        let mapped: usize = self.map.values().map(|e| e.data.mapped_len()).sum();
+        assert_eq!(self.stats.logical_bytes, logical);
+        assert_eq!(self.stats.mapped_bytes, mapped);
+    }
+}
+
+#[cfg(test)]
+impl<K, S> HashCache<K, S, crate::sys::Madvise>
+where
+    K: Eq + Hash,
+    S: BuildHasher,
+{
     fn force_discard_page<Q>(&mut self, key: &Q, page_index: usize) -> bool
     where
         K: Borrow<Q>,
@@ -473,18 +493,14 @@ where
             false
         }
     }
-
-    #[cfg(test)]
-    fn check_invariants(&self) {
-        self.evictor.check_invariants();
-        let logical: usize = self.map.values().map(|e| e.data.len()).sum();
-        let mapped: usize = self.map.values().map(|e| e.data.mapped_len()).sum();
-        assert_eq!(self.stats.logical_bytes, logical);
-        assert_eq!(self.stats.mapped_bytes, mapped);
-    }
 }
 
-/// An OS-reclaimable byte-slice cache backed by [`BTreeMap`].
+/// An OS-reclaimable byte-slice cache backed by [`BTreeMap`] and storage
+/// backend `B`.
+///
+/// Most callers should use the platform-default alias [`crate::BTreeCache`]
+/// (or an explicit OS submodule alias such as `mad_cache::macos::mach::BTreeCache`
+/// or `mad_cache::macos::madvise::BTreeCache`).
 ///
 /// Keys only need to implement [`Ord`] (plus [`Clone`] on [`insert`](Self::insert)),
 /// with no [`Hash`] requirement. Book-keeping metadata lives in ordinary memory
@@ -499,13 +515,13 @@ where
 /// cache.insert(1u64, b"abcdef").unwrap();
 /// assert_eq!(cache.get_range(&1, 2..5), Ok(Some(b"cde".to_vec())));
 /// ```
-pub struct BTreeCache<K> {
-    map: BTreeMap<K, Entry>,
+pub struct BTreeCache<K, B = DefaultBackend> {
+    map: BTreeMap<K, Entry<B>>,
     evictor: Evictor<K>,
     stats: Stats,
 }
 
-impl<K> fmt::Debug for BTreeCache<K> {
+impl<K, B> fmt::Debug for BTreeCache<K, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BTreeCache")
             .field("policy", &self.evictor.policy())
@@ -516,7 +532,7 @@ impl<K> fmt::Debug for BTreeCache<K> {
     }
 }
 
-impl<K> BTreeCache<K> {
+impl<K, B> BTreeCache<K, B> {
     /// Creates an empty cache governed by `policy`.
     pub fn new(policy: Policy) -> Self {
         Self {
@@ -562,7 +578,7 @@ impl<K> BTreeCache<K> {
     }
 }
 
-impl<K: Ord> BTreeCache<K> {
+impl<K: Ord, B: Backend> BTreeCache<K, B> {
     /// Returns `true` if `key` is currently present in cache metadata.
     ///
     /// This does not touch discardable pages, verify residency, or update
@@ -607,7 +623,7 @@ impl<K: Ord> BTreeCache<K> {
             drop_entry(old, &mut self.evictor, &mut self.stats);
         }
 
-        let mapped_len = Discardable::mapped_len_for(data.len())?;
+        let mapped_len = B::mapped_len_for(data.len())?;
         let cost = entry_cost(mapped_len);
         if !self.evictor.can_fit(cost) {
             return Ok(false);
@@ -623,7 +639,7 @@ impl<K: Ord> BTreeCache<K> {
             }
         }
 
-        let stored = Discardable::new(data)?;
+        let stored = B::new(data)?;
         let handle = self.evictor.on_insert_with(cost, || key.clone())?;
         self.stats.add(&stored);
         self.map.insert(
@@ -784,6 +800,17 @@ impl<K: Ord> BTreeCache<K> {
     }
 
     #[cfg(test)]
+    fn check_invariants(&self) {
+        self.evictor.check_invariants();
+        let logical: usize = self.map.values().map(|e| e.data.len()).sum();
+        let mapped: usize = self.map.values().map(|e| e.data.mapped_len()).sum();
+        assert_eq!(self.stats.logical_bytes, logical);
+        assert_eq!(self.stats.mapped_bytes, mapped);
+    }
+}
+
+#[cfg(test)]
+impl<K: Ord> BTreeCache<K, crate::sys::Madvise> {
     fn force_discard_page<Q>(&mut self, key: &Q, page_index: usize) -> bool
     where
         K: Borrow<Q>,
@@ -796,29 +823,237 @@ impl<K: Ord> BTreeCache<K> {
             false
         }
     }
-
-    #[cfg(test)]
-    fn check_invariants(&self) {
-        self.evictor.check_invariants();
-        let logical: usize = self.map.values().map(|e| e.data.len()).sum();
-        let mapped: usize = self.map.values().map(|e| e.data.mapped_len()).sum();
-        assert_eq!(self.stats.logical_bytes, logical);
-        assert_eq!(self.stats.mapped_bytes, mapped);
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::evict::Limits;
+    use crate::sys::Madvise;
     use std::collections::hash_map::DefaultHasher;
     use std::hash::BuildHasherDefault;
 
-    #[test]
-    fn caches_are_send_and_sync() {
+    fn run_backend_suite<B: Backend>() {
         fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<HashCache<String>>();
-        assert_send_sync::<BTreeCache<String>>();
+        assert_send_sync::<HashCache<String, RandomState, B>>();
+        assert_send_sync::<BTreeCache<String, B>>();
+
+        // 0-byte, 1-byte, borrowed &str lookup, and lazy discard.
+        {
+            let mut cache: HashCache<String, RandomState, B> = HashCache::new(Policy::NoEviction);
+            assert!(cache.is_empty());
+            assert!(cache.insert("empty".to_string(), &[]).unwrap());
+            assert!(cache.insert("one".to_string(), &[0x7f]).unwrap());
+            assert!(cache.insert("one_zero".to_string(), &[0u8]).unwrap());
+            assert_eq!(cache.len(), 3);
+            assert_eq!(cache.logical_bytes(), 2);
+            assert_eq!(cache.slice_len("empty"), Some(0));
+            assert_eq!(cache.slice_len("one"), Some(1));
+
+            assert_eq!(cache.get("empty").as_deref(), Some(&[][..]));
+            assert_eq!(cache.get("one").as_deref(), Some(&[0x7f][..]));
+            assert_eq!(cache.get("one_zero").as_deref(), Some(&[0u8][..]));
+
+            let mut buf = [0u8; 0];
+            assert_eq!(cache.get_range_into("empty", 0, &mut buf), Ok(true));
+            assert!(cache.get_range_into("empty", 1, &mut buf).is_err());
+
+            assert!(cache.force_discard("empty"));
+            assert!(cache.force_discard("one"));
+            assert!(cache.force_discard("one_zero"));
+
+            assert_eq!(cache.get("empty").as_deref(), Some(&[][..]));
+            assert_eq!(cache.get("one"), None);
+            assert!(!cache.contains_key("one"));
+            // All-zero slice may survive on sentinel backends or miss on
+            // OS-tracked backends, but must never return corrupted bytes.
+            if let Some(z) = cache.get("one_zero") {
+                assert_eq!(z, vec![0u8]);
+            }
+            cache.check_invariants();
+        }
+
+        // Overwrite and oversized overwrite never leave stale data.
+        {
+            let ps = B::mapped_len_for(1).unwrap();
+            let mut cache: HashCache<u32, RandomState, B> =
+                HashCache::new(Policy::Lru(Limits::bytes(ps * 2)));
+
+            assert!(cache.insert(1, &vec![0x11; ps]).unwrap());
+            assert!(cache.insert(2, &vec![0x22; ps]).unwrap());
+            assert_eq!(cache.len(), 2);
+
+            assert!(cache.insert(1, &vec![0x33; ps * 2]).unwrap());
+            assert_eq!(cache.len(), 1);
+            assert!(!cache.contains_key(&2));
+            assert_eq!(cache.get(&1).unwrap(), vec![0x33; ps * 2]);
+            cache.check_invariants();
+
+            assert!(!cache.insert(1, &vec![0x44; ps * 3]).unwrap());
+            assert!(!cache.contains_key(&1));
+            assert!(cache.is_empty());
+            assert_eq!(cache.logical_bytes(), 0);
+            assert_eq!(cache.mapped_bytes(), 0);
+            cache.check_invariants();
+        }
+
+        // Oversized new key does not evict existing entries.
+        {
+            let ps = B::mapped_len_for(1).unwrap();
+            let mut cache: BTreeCache<u32, B> = BTreeCache::new(Policy::Sieve(Limits::bytes(ps)));
+            assert!(cache.insert(1, &[1u8; 16]).unwrap());
+            assert!(!cache.insert(2, &vec![2u8; ps + 1]).unwrap());
+            assert!(cache.contains_key(&1));
+            assert_eq!(cache.get(&1).as_deref(), Some(&[1u8; 16][..]));
+            cache.check_invariants();
+        }
+
+        // get_into reuses Vec and clears on miss or discard.
+        {
+            let mut cache: HashCache<&str, BuildHasherDefault<DefaultHasher>, B> =
+                HashCache::with_hasher(
+                    Policy::Sieve(Limits::entries(4)),
+                    BuildHasherDefault::<DefaultHasher>::default(),
+                );
+            cache.insert("k", b"payload-data").unwrap();
+
+            let mut buf = Vec::with_capacity(64);
+            assert!(cache.get_into("k", &mut buf));
+            assert_eq!(&buf, b"payload-data");
+            assert!(buf.capacity() >= 64);
+
+            assert!(!cache.get_into("missing", &mut buf));
+            assert!(buf.is_empty());
+
+            assert!(cache.force_discard("k"));
+            buf.extend_from_slice(b"junk");
+            assert!(!cache.get_into("k", &mut buf));
+            assert!(buf.is_empty());
+            assert!(cache.is_empty());
+            cache.check_invariants();
+        }
+
+        // SIEVE and LRU interact cleanly with lazy OS reclamation.
+        for policy in [
+            Policy::Sieve(Limits::entries(3)),
+            Policy::Lru(Limits::entries(3)),
+        ] {
+            let mut h: HashCache<u32, RandomState, B> = HashCache::new(policy);
+            let mut b: BTreeCache<u32, B> = BTreeCache::new(policy);
+
+            for k in 0..3u32 {
+                let data = vec![(k + 1) as u8; 32];
+                h.insert(k, &data).unwrap();
+                b.insert(k, &data).unwrap();
+            }
+            assert!(h.get(&0).is_some());
+            assert!(b.get(&0).is_some());
+
+            assert!(h.force_discard(&2));
+            assert!(b.force_discard(&2));
+            assert_eq!(h.get(&2), None);
+            assert_eq!(b.get(&2), None);
+            assert_eq!(h.len(), 2);
+            assert_eq!(b.len(), 2);
+
+            h.insert(3, &[4u8; 32]).unwrap();
+            b.insert(3, &[4u8; 32]).unwrap();
+            assert_eq!(h.len(), 3);
+            assert_eq!(b.len(), 3);
+            assert!(h.contains_key(&0) && h.contains_key(&1) && h.contains_key(&3));
+            assert!(b.contains_key(&0) && b.contains_key(&1) && b.contains_key(&3));
+
+            h.insert(4, &[5u8; 32]).unwrap();
+            b.insert(4, &[5u8; 32]).unwrap();
+            assert!(h.contains_key(&0));
+            assert!(!h.contains_key(&1));
+            assert!(b.contains_key(&0));
+            assert!(!b.contains_key(&1));
+
+            h.check_invariants();
+            b.check_invariants();
+        }
+
+        // Zero-byte entries are bounded under byte limit.
+        {
+            let mut cache: HashCache<u32, RandomState, B> =
+                HashCache::new(Policy::Lru(Limits::bytes(384)));
+            for k in 0..10u32 {
+                assert!(cache.insert(k, &[]).unwrap());
+            }
+            assert_eq!(cache.len(), 3);
+            assert_eq!(cache.logical_bytes(), 0);
+            assert_eq!(cache.mapped_bytes(), 0);
+            assert!(cache.contains_key(&7) && cache.contains_key(&8) && cache.contains_key(&9));
+            cache.check_invariants();
+        }
+
+        // Out-of-bounds subslice leaves entry intact, and Ord-only keys work.
+        {
+            #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+            struct OrdKey(u32);
+
+            let mut cache: BTreeCache<OrdKey, B> = BTreeCache::new(Policy::NoEviction);
+            cache.insert(OrdKey(1), b"abcd").unwrap();
+            let mut buf = [0u8; 4];
+            assert!(cache.get_range_into(&OrdKey(1), 2, &mut buf).is_err());
+            assert!(cache.get_range(&OrdKey(1), 0..5).is_err());
+            assert_eq!(cache.get(&OrdKey(1)).as_deref(), Some(b"abcd".as_slice()));
+            cache.check_invariants();
+        }
+
+        // Explicit remove, clear, Debug, and counters.
+        {
+            let mut h: HashCache<u32, RandomState, B> =
+                HashCache::with_capacity(Policy::Sieve(Limits::entries(8)), 8);
+            let mut b: BTreeCache<u32, B> = BTreeCache::new(Policy::Sieve(Limits::entries(8)));
+            assert_eq!(h.policy(), Policy::Sieve(Limits::entries(8)));
+            assert_eq!(b.policy(), Policy::Sieve(Limits::entries(8)));
+            assert!(format!("{h:?}").contains("HashCache"));
+            assert!(format!("{b:?}").contains("BTreeCache"));
+
+            h.insert(1, &[1u8; 100]).unwrap();
+            h.insert(2, &[2u8; 200]).unwrap();
+            b.insert(1, &[1u8; 100]).unwrap();
+            b.insert(2, &[2u8; 200]).unwrap();
+            assert_eq!(b.slice_len(&2), Some(200));
+
+            let mut vec = Vec::new();
+            assert!(b.get_into(&2, &mut vec));
+            assert_eq!(vec, vec![2u8; 200]);
+
+            assert!(h.remove(&1));
+            assert!(!h.remove(&1));
+            assert!(b.remove(&1));
+            assert!(!b.remove(&1));
+            assert_eq!(h.len(), 1);
+            assert_eq!(b.len(), 1);
+            assert_eq!(h.logical_bytes(), 200);
+            assert_eq!(b.logical_bytes(), 200);
+            h.check_invariants();
+            b.check_invariants();
+
+            h.clear();
+            b.clear();
+            assert!(h.is_empty());
+            assert!(b.is_empty());
+            assert_eq!(h.logical_bytes(), 0);
+            assert_eq!(b.logical_bytes(), 0);
+            assert_eq!(h.mapped_bytes(), 0);
+            assert_eq!(b.mapped_bytes(), 0);
+            h.check_invariants();
+            b.check_invariants();
+        }
+    }
+
+    #[test]
+    fn default_backend_passes_full_cache_suite() {
+        run_backend_suite::<DefaultBackend>();
+    }
+
+    #[test]
+    fn madvise_backend_passes_full_cache_suite() {
+        run_backend_suite::<Madvise>();
     }
 
     #[test]
@@ -838,56 +1073,29 @@ mod tests {
     }
 
     #[test]
-    fn hash_cache_zero_and_one_byte_slices_and_borrow_lookup() {
-        let mut cache = HashCache::new(Policy::NoEviction);
-        assert!(cache.is_empty());
-        assert!(cache.insert("empty".to_string(), &[]).unwrap());
-        assert!(cache.insert("one".to_string(), &[0x7f]).unwrap());
-        assert!(cache.insert("one_zero".to_string(), &[0u8]).unwrap());
-        assert_eq!(cache.len(), 3);
-        assert_eq!(cache.logical_bytes(), 2);
-        assert_eq!(cache.slice_len("empty"), Some(0));
-        assert_eq!(cache.slice_len("one"), Some(1));
-
-        assert_eq!(cache.get("empty").as_deref(), Some(&[][..]));
-        assert_eq!(cache.get("one").as_deref(), Some(&[0x7f][..]));
-        assert_eq!(cache.get("one_zero").as_deref(), Some(&[0u8][..]));
-
-        let mut buf = [0u8; 0];
-        assert_eq!(cache.get_range_into("empty", 0, &mut buf), Ok(true));
-        assert!(cache.get_range_into("empty", 1, &mut buf).is_err());
-
-        // Simulated OS reclamation removes non-zero 1-byte entry lazily, while
-        // empty and all-zero entries remain intact.
-        assert!(cache.force_discard("empty"));
-        assert!(cache.force_discard("one"));
+    fn madvise_all_zero_entry_survives_discard() {
+        let mut cache: HashCache<&str, RandomState, Madvise> = HashCache::new(Policy::NoEviction);
+        assert!(cache.insert("one_zero", &[0u8]).unwrap());
         assert!(cache.force_discard("one_zero"));
-
-        assert_eq!(cache.get("empty").as_deref(), Some(&[][..]));
-        assert_eq!(cache.get("one"), None);
-        assert!(!cache.contains_key("one"));
-        assert_eq!(cache.len(), 2);
         assert_eq!(cache.get("one_zero").as_deref(), Some(&[0u8][..]));
         cache.check_invariants();
     }
 
     #[test]
-    fn btree_cache_ord_only_key_and_subslice_discard() {
-        // Key type implementing Ord + Clone, intentionally NOT Hash.
+    fn madvise_btree_partial_page_discard() {
         #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
         struct OrdKey(u32);
 
-        let ps = Discardable::mapped_len_for(1).unwrap();
+        let ps = <Madvise as crate::sys::sealed::Storage>::mapped_len_for(1).unwrap();
         let mut payload = vec![0u8; ps * 3];
         payload[..ps].fill(0xaa);
         // Page 1 is all zeros.
         payload[ps * 2..].fill(0xcc);
 
-        let mut cache = BTreeCache::new(Policy::NoEviction);
+        let mut cache: BTreeCache<OrdKey, Madvise> = BTreeCache::new(Policy::NoEviction);
         assert!(cache.insert(OrdKey(7), &payload).unwrap());
         assert_eq!(cache.mapped_bytes(), ps * 3);
 
-        // Discard page 2 only: reading page 0 and page 1 still hits!
         assert!(cache.force_discard_page(&OrdKey(7), 2));
         let mut dst = vec![0u8; ps];
         assert_eq!(cache.get_range_into(&OrdKey(7), 0, &mut dst), Ok(true));
@@ -895,8 +1103,6 @@ mod tests {
         assert_eq!(cache.get_range_into(&OrdKey(7), ps, &mut dst), Ok(true));
         assert!(dst.iter().all(|&b| b == 0));
 
-        // Reading anything touching page 2 detects reclamation and lazily
-        // removes the entry.
         assert_eq!(
             cache.get_range_into(&OrdKey(7), ps * 2 - 4, &mut dst[..8]),
             Ok(false)
@@ -909,202 +1115,23 @@ mod tests {
     }
 
     #[test]
-    fn overwrite_and_oversized_overwrite_never_leave_stale_data() {
-        let ps = Discardable::mapped_len_for(1).unwrap();
-        let mut cache = HashCache::new(Policy::Lru(Limits::bytes(ps * 2)));
-
-        assert!(cache.insert(1u32, &vec![0x11; ps]).unwrap());
-        assert!(cache.insert(2u32, &vec![0x22; ps]).unwrap());
-        assert_eq!(cache.len(), 2);
-
-        // Overwrite key 1 with a differently sized slice that fits.
-        assert!(cache.insert(1u32, &vec![0x33; ps * 2]).unwrap());
-        assert_eq!(cache.len(), 1);
-        assert!(!cache.contains_key(&2));
-        assert_eq!(cache.get(&1).unwrap(), vec![0x33; ps * 2]);
-        cache.check_invariants();
-
-        // Overwrite key 1 with an oversized slice: must remove stale key 1
-        // without caching the oversized value.
-        assert!(!cache.insert(1u32, &vec![0x44; ps * 3]).unwrap());
-        assert!(!cache.contains_key(&1));
-        assert!(cache.is_empty());
-        assert_eq!(cache.logical_bytes(), 0);
-        assert_eq!(cache.mapped_bytes(), 0);
-        cache.check_invariants();
-    }
-
-    #[test]
-    fn oversized_new_key_does_not_evict_existing_entries() {
-        let ps = Discardable::mapped_len_for(1).unwrap();
-        let mut cache = BTreeCache::new(Policy::Sieve(Limits::bytes(ps)));
-        assert!(cache.insert(1u32, &[1u8; 16]).unwrap());
-        assert!(!cache.insert(2u32, &vec![2u8; ps + 1]).unwrap());
-        assert!(cache.contains_key(&1));
-        assert_eq!(cache.get(&1).as_deref(), Some(&[1u8; 16][..]));
-        cache.check_invariants();
-    }
-
-    #[test]
-    fn get_into_reuses_vec_and_clears_on_miss_or_discard() {
-        let mut cache = HashCache::with_hasher(
-            Policy::Sieve(Limits::entries(4)),
-            BuildHasherDefault::<DefaultHasher>::default(),
-        );
-        cache.insert("k", b"payload-data").unwrap();
-
-        let mut buf = Vec::with_capacity(64);
-        assert!(cache.get_into("k", &mut buf));
-        assert_eq!(&buf, b"payload-data");
-        assert!(buf.capacity() >= 64);
-
-        // Missing key clears buf and returns false.
-        assert!(!cache.get_into("missing", &mut buf));
-        assert!(buf.is_empty());
-
-        // Discarded key clears buf, removes entry, and returns false.
-        assert!(cache.force_discard("k"));
-        buf.extend_from_slice(b"junk");
-        assert!(!cache.get_into("k", &mut buf));
-        assert!(buf.is_empty());
-        assert!(cache.is_empty());
-        cache.check_invariants();
-    }
-
-    #[test]
-    fn sieve_and_lru_interact_cleanly_with_lazy_os_reclamation() {
-        for policy in [
-            Policy::Sieve(Limits::entries(3)),
-            Policy::Lru(Limits::entries(3)),
-        ] {
-            let mut h = HashCache::new(policy);
-            let mut b = BTreeCache::new(policy);
-
-            for k in 0..3u32 {
-                let data = vec![(k + 1) as u8; 32];
-                h.insert(k, &data).unwrap();
-                b.insert(k, &data).unwrap();
-            }
-            // Hit 0 so it is visited / MRU.
-            assert!(h.get(&0).is_some());
-            assert!(b.get(&0).is_some());
-
-            // Simulate OS reclaiming key 2 out-of-order.
-            assert!(h.force_discard(&2));
-            assert!(b.force_discard(&2));
-            assert_eq!(h.get(&2), None);
-            assert_eq!(b.get(&2), None);
-            assert_eq!(h.len(), 2);
-            assert_eq!(b.len(), 2);
-
-            // Inserting key 3 now fits without evicting 0 or 1!
-            h.insert(3, &[4u8; 32]).unwrap();
-            b.insert(3, &[4u8; 32]).unwrap();
-            assert_eq!(h.len(), 3);
-            assert_eq!(b.len(), 3);
-            assert!(h.contains_key(&0) && h.contains_key(&1) && h.contains_key(&3));
-            assert!(b.contains_key(&0) && b.contains_key(&1) && b.contains_key(&3));
-
-            // Inserting key 4 evicts key 1 (unvisited / LRU), retaining 0.
-            h.insert(4, &[5u8; 32]).unwrap();
-            b.insert(4, &[5u8; 32]).unwrap();
-            assert!(h.contains_key(&0));
-            assert!(!h.contains_key(&1));
-            assert!(b.contains_key(&0));
-            assert!(!b.contains_key(&1));
-
-            h.check_invariants();
-            b.check_invariants();
-        }
-    }
-
-    #[test]
-    fn zero_byte_entries_are_bounded_under_byte_limit() {
-        // 128 bytes per empty entry -> max 3 empty entries in a 384-byte budget.
-        let mut cache = HashCache::new(Policy::Lru(Limits::bytes(384)));
-        for k in 0..10u32 {
-            assert!(cache.insert(k, &[]).unwrap());
-        }
-        assert_eq!(cache.len(), 3);
-        assert_eq!(cache.logical_bytes(), 0);
-        assert_eq!(cache.mapped_bytes(), 0);
-        assert!(cache.contains_key(&7) && cache.contains_key(&8) && cache.contains_key(&9));
-        cache.check_invariants();
-    }
-
-    #[test]
-    fn out_of_bounds_subslice_leaves_entry_intact() {
-        let mut cache = BTreeCache::new(Policy::NoEviction);
-        cache.insert(1u32, b"abcd").unwrap();
-        let mut buf = [0u8; 4];
-        assert!(cache.get_range_into(&1, 2, &mut buf).is_err());
-        assert!(cache.get_range(&1, 0..5).is_err());
-        assert_eq!(cache.get(&1).as_deref(), Some(b"abcd".as_slice()));
-        cache.check_invariants();
-    }
-
-    #[test]
-    fn hash_cache_partial_page_discard_and_get_range() {
-        let ps = Discardable::mapped_len_for(1).unwrap();
+    fn madvise_hash_partial_page_discard_and_get_range() {
+        let ps = <Madvise as crate::sys::sealed::Storage>::mapped_len_for(1).unwrap();
         let mut payload = vec![0u8; ps * 2 + 10];
         payload[..ps].fill(0x55);
         payload[ps..ps * 2].fill(0x66);
         payload[ps * 2..].fill(0x77);
 
-        let mut cache = HashCache::new(Policy::NoEviction);
+        let mut cache: HashCache<&str, RandomState, Madvise> = HashCache::new(Policy::NoEviction);
         assert_eq!(cache.policy(), Policy::NoEviction);
         assert!(cache.insert("blob", &payload).unwrap());
         assert!(cache.force_discard_page("blob", 1));
 
-        // Page 0 and page 2 still read cleanly via get_range.
         assert_eq!(cache.get_range("blob", 0..16), Ok(Some(vec![0x55; 16])));
         assert_eq!(cache.get_range("blob", ps * 2..), Ok(Some(vec![0x77; 10])));
-        // Touching discarded page 1 detects reclamation and removes the key.
         assert_eq!(cache.get_range("blob", ps..ps + 8), Ok(None));
         assert!(!cache.contains_key("blob"));
         assert_eq!(cache.slice_len("blob"), None);
         cache.check_invariants();
-    }
-
-    #[test]
-    fn explicit_remove_and_clear_update_all_counters() {
-        let mut h = HashCache::with_capacity(Policy::Sieve(Limits::entries(8)), 8);
-        let mut b = BTreeCache::new(Policy::Sieve(Limits::entries(8)));
-        assert_eq!(h.policy(), Policy::Sieve(Limits::entries(8)));
-        assert_eq!(b.policy(), Policy::Sieve(Limits::entries(8)));
-        assert!(format!("{h:?}").contains("HashCache"));
-        assert!(format!("{b:?}").contains("BTreeCache"));
-
-        h.insert(1u32, &[1u8; 100]).unwrap();
-        h.insert(2u32, &[2u8; 200]).unwrap();
-        b.insert(1u32, &[1u8; 100]).unwrap();
-        b.insert(2u32, &[2u8; 200]).unwrap();
-        assert_eq!(b.slice_len(&2), Some(200));
-
-        let mut vec = Vec::new();
-        assert!(b.get_into(&2, &mut vec));
-        assert_eq!(vec, vec![2u8; 200]);
-
-        assert!(h.remove(&1));
-        assert!(!h.remove(&1));
-        assert!(b.remove(&1));
-        assert!(!b.remove(&1));
-        assert_eq!(h.len(), 1);
-        assert_eq!(b.len(), 1);
-        assert_eq!(h.logical_bytes(), 200);
-        assert_eq!(b.logical_bytes(), 200);
-        h.check_invariants();
-        b.check_invariants();
-
-        h.clear();
-        b.clear();
-        assert!(h.is_empty());
-        assert!(b.is_empty());
-        assert_eq!(h.logical_bytes(), 0);
-        assert_eq!(b.logical_bytes(), 0);
-        assert_eq!(h.mapped_bytes(), 0);
-        assert_eq!(b.mapped_bytes(), 0);
-        h.check_invariants();
-        b.check_invariants();
     }
 }

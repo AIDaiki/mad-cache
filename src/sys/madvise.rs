@@ -12,21 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Linux discardable memory backed by anonymous `mmap` + `madvise(MADV_FREE)`.
+//! Shared sentinel-based discardable memory backend.
 //!
-//! Because Linux reclaims `MADV_FREE` pages asynchronously (potentially even
-//! mid-`memcpy`) and maps reclaimed pages to zeros without reporting a flag,
+//! Used by OS primitives that lazily discard pages asynchronously to zeros
+//! without reporting a per-page discard flag:
+//! * Linux / Android: anonymous `mmap` + `madvise(..., MADV_FREE)`
+//! * macOS: anonymous `mmap` + `madvise(..., MADV_FREE_REUSABLE)`
+//! * Windows (planned): `VirtualAlloc(..., MEM_RESET)`
+//!
+//! Because the kernel may reclaim a page at any instant (even mid-`memcpy`),
 //! each page stores the `u16` byte offset of one non-zero aligned `usize` word
-//! on that page. An offset of `0xffff` marks an all-zero page, which requires
-//! no verification because a reclaimed zero page is indistinguishable from the
-//! original.
+//! on that page. An offset of `0xffff` marks an all-zero page, which skips
+//! faulting physical frames on insert and requires no verification on read
+//! because a reclaimed zero page is indistinguishable from the original.
 //!
-//! Reads use a copy-then-verify strategy: copy the requested subslice first,
-//! issue an `AcqRel` memory fence so all copy loads complete before any
+//! Reads use a two-pass copy-then-verify strategy: copy the requested subslice
+//! first, issue an `AcqRel` memory fence so all copy loads complete before any
 //! sentinel load, and then volatile-read each touched page's sentinel word.
-//! Because reclamation is one-way (a reclaimed page never regains its old
-//! non-zero data), a non-zero sentinel after the copy guarantees the copied
-//! bytes from that page are intact.
+//! Because reclamation is one-way, a non-zero sentinel after the copy
+//! guarantees the copied bytes from that page are intact.
 
 use std::fmt;
 use std::io;
@@ -49,7 +53,8 @@ const WORD_SIZE: usize = size_of::<usize>();
 
 /// Returns the runtime OS page size, validated to be a power of two in
 /// `[size_of::<usize>(), 65536]`.
-fn runtime_page_size() -> io::Result<usize> {
+#[cfg(unix)]
+pub(super) fn runtime_page_size() -> io::Result<usize> {
     static PAGE_SIZE: OnceLock<Result<usize, &'static str>> = OnceLock::new();
     let res = *PAGE_SIZE.get_or_init(|| {
         // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions and is thread-safe.
@@ -88,13 +93,85 @@ fn find_sentinel(chunk: &[u8]) -> u16 {
     ZERO_PAGE_SENTINEL
 }
 
-/// Linux `mmap` + `madvise(MADV_FREE)` discardable byte buffer.
+/// Allocates `mapped_len` zero-initialized page-aligned bytes from the OS.
+#[cfg(unix)]
+fn os_alloc(mapped_len: usize) -> io::Result<NonNull<u8>> {
+    // SAFETY: `mapped_len` is non-zero and page-aligned; requesting an
+    // anonymous private read/write mapping with `addr = NULL` and `fd = -1`
+    // is valid on Unix.
+    #[allow(unsafe_code)]
+    let raw = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            mapped_len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if raw == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    NonNull::new(raw.cast::<u8>())
+        .ok_or_else(|| io::Error::other("mmap succeeded with null pointer"))
+}
+
+/// Advises the OS that `ptr..ptr + mapped_len` may be lazily reclaimed.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn os_mark_discardable(ptr: NonNull<u8>, mapped_len: usize) -> io::Result<()> {
+    // SAFETY: `ptr` is page-aligned and valid for `mapped_len` bytes of
+    // anonymous private memory.
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::madvise(ptr.as_ptr().cast(), mapped_len, libc::MADV_FREE) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Releases `ptr..ptr + mapped_len` back to the OS.
+#[cfg(unix)]
+fn os_free(ptr: NonNull<u8>, mapped_len: usize) {
+    // SAFETY: `ptr` and `mapped_len` came from a successful `os_alloc` call,
+    // and `os_free` is called at most once (from `Drop`).
+    #[allow(unsafe_code)]
+    unsafe {
+        let _ = libc::munmap(ptr.as_ptr().cast(), mapped_len);
+    }
+}
+
+/// Immediately discards `ptr + byte_offset..ptr + byte_offset + len` to zeros
+/// for testing.
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+fn os_force_discard_range(ptr: NonNull<u8>, byte_offset: usize, len: usize) {
+    // SAFETY: `ptr + byte_offset` is page-aligned and
+    // `byte_offset + len <= mapped_len` within an anonymous private mapping.
+    #[allow(unsafe_code)]
+    let rc = unsafe {
+        libc::madvise(
+            ptr.as_ptr().add(byte_offset).cast(),
+            len,
+            libc::MADV_DONTNEED,
+        )
+    };
+    assert_eq!(
+        rc,
+        0,
+        "madvise(MADV_DONTNEED) failed: {}",
+        io::Error::last_os_error()
+    );
+}
+
+/// Sentinel-verified discardable byte buffer (`madvise(MADV_FREE)` on Linux,
+/// `madvise(MADV_FREE_REUSABLE)` on macOS, `VirtualAlloc(MEM_RESET)` on
+/// Windows).
 pub(crate) struct Discardable {
-    /// Base pointer of the anonymous mapping, or dangling when `mapped_len == 0`.
+    /// Base pointer of the OS mapping, or dangling when `mapped_len == 0`.
     ptr: NonNull<u8>,
     /// Logical length of the stored byte slice.
     len: usize,
-    /// Length of the `mmap` allocation in bytes (multiple of `page_size`, or 0).
+    /// Length of the OS allocation in bytes (multiple of `page_size`, or 0).
     mapped_len: usize,
     /// Runtime page size in bytes.
     page_size: usize,
@@ -103,8 +180,8 @@ pub(crate) struct Discardable {
     sentinels: Box<[u16]>,
 }
 
-// SAFETY: `Discardable` uniquely owns its anonymous `mmap` allocation and
-// `munmap` may be invoked from any thread.
+// SAFETY: `Discardable` uniquely owns its anonymous OS mapping and freeing it
+// from another thread is sound.
 #[allow(unsafe_code)]
 unsafe impl Send for Discardable {}
 
@@ -115,7 +192,7 @@ unsafe impl Sync for Discardable {}
 
 impl fmt::Debug for Discardable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Discardable")
+        f.debug_struct("MadviseDiscardable")
             .field("len", &self.len)
             .field("mapped_len", &self.mapped_len)
             .field("page_size", &self.page_size)
@@ -146,8 +223,8 @@ impl Discardable {
         Ok(mapped_len)
     }
 
-    /// Allocates an anonymous `mmap` region holding `data`, records per-page
-    /// sentinels, and advises the kernel with `MADV_FREE`.
+    /// Allocates an OS mapping holding `data`, records per-page sentinels, and
+    /// marks the mapping discardable.
     pub(crate) fn new(data: &[u8]) -> io::Result<Self> {
         let page_size = runtime_page_size()?;
         let mapped_len = Self::mapped_len_for(data.len())?;
@@ -163,7 +240,7 @@ impl Discardable {
         let num_pages = mapped_len / page_size;
 
         // Compute sentinels and reserve normal-memory metadata before mapping
-        // so OOM here never leaves a transient mmap.
+        // so OOM here never leaves a transient OS mapping.
         let mut sentinels = Vec::new();
         sentinels.try_reserve_exact(num_pages).map_err(|_| {
             io::Error::new(
@@ -175,28 +252,10 @@ impl Discardable {
             sentinels.push(find_sentinel(chunk));
         }
 
-        // SAFETY: `mapped_len` is non-zero and page-aligned; requesting an
-        // anonymous private read/write mapping with `addr = NULL` and `fd = -1`
-        // is always valid on Linux.
-        #[allow(unsafe_code)]
-        let raw = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                mapped_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        let ptr = NonNull::new(raw.cast::<u8>())
-            .ok_or_else(|| io::Error::other("mmap succeeded with null pointer"))?;
+        let ptr = os_alloc(mapped_len)?;
 
-        // Construct `Self` immediately so `Drop` unmaps the region if `madvise`
-        // fails.
+        // Construct `Self` immediately so `Drop` releases the mapping if
+        // `os_mark_discardable` fails.
         let buf = Self {
             ptr,
             len: data.len(),
@@ -205,7 +264,7 @@ impl Discardable {
             sentinels: sentinels.into_boxed_slice(),
         };
 
-        // Copy only non-zero pages into the freshly mapped anonymous memory.
+        // Copy only non-zero pages into the freshly mapped zero-filled memory.
         // All-zero pages remain untouched (zero-filled by the OS without
         // faulting in physical frames).
         for (page_idx, (chunk, &sentinel)) in
@@ -228,14 +287,7 @@ impl Discardable {
             }
         }
 
-        // SAFETY: `buf.ptr` is page-aligned and valid for `buf.mapped_len`
-        // bytes of anonymous private memory.
-        #[allow(unsafe_code)]
-        let rc = unsafe { libc::madvise(buf.ptr.as_ptr().cast(), buf.mapped_len, libc::MADV_FREE) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-
+        os_mark_discardable(buf.ptr, buf.mapped_len)?;
         Ok(buf)
     }
 
@@ -265,7 +317,7 @@ impl Discardable {
         let end = offset + dst.len();
 
         // Copy first using raw pointers (never creating a `&[u8]` to
-        // `MADV_FREE` memory, whose bytes may be replaced with zeros by the
+        // discardable memory, whose bytes may be replaced with zeros by the
         // kernel at any moment).
         //
         // SAFETY: `offset + dst.len() <= self.len <= self.mapped_len`, the
@@ -306,51 +358,20 @@ impl Discardable {
         true
     }
 
-    /// Discards all backing pages immediately via `MADV_DONTNEED` for testing.
+    /// Discards all backing pages immediately for testing.
     #[cfg(test)]
     pub(crate) fn force_discard(&mut self) {
         if self.mapped_len == 0 {
             return;
         }
-        // SAFETY: `self.ptr` is page-aligned and valid for `self.mapped_len`
-        // bytes of anonymous private memory.
-        #[allow(unsafe_code)]
-        let rc = unsafe {
-            libc::madvise(
-                self.ptr.as_ptr().cast(),
-                self.mapped_len,
-                libc::MADV_DONTNEED,
-            )
-        };
-        assert_eq!(
-            rc,
-            0,
-            "madvise(MADV_DONTNEED) failed: {}",
-            io::Error::last_os_error()
-        );
+        os_force_discard_range(self.ptr, 0, self.mapped_len);
     }
 
-    /// Discards a single backing page immediately via `MADV_DONTNEED` for testing.
+    /// Discards a single backing page immediately for testing.
     #[cfg(test)]
     pub(crate) fn force_discard_page(&mut self, page_index: usize) {
         assert!(page_index < self.sentinels.len());
-        let byte_offset = page_index * self.page_size;
-        // SAFETY: `byte_offset` is page-aligned and
-        // `byte_offset + self.page_size <= self.mapped_len`.
-        #[allow(unsafe_code)]
-        let rc = unsafe {
-            libc::madvise(
-                self.ptr.as_ptr().add(byte_offset).cast(),
-                self.page_size,
-                libc::MADV_DONTNEED,
-            )
-        };
-        assert_eq!(
-            rc,
-            0,
-            "madvise(MADV_DONTNEED) failed: {}",
-            io::Error::last_os_error()
-        );
+        os_force_discard_range(self.ptr, page_index * self.page_size, self.page_size);
     }
 
     /// Returns the runtime OS page size used for this mapping.
@@ -363,12 +384,7 @@ impl Discardable {
 impl Drop for Discardable {
     fn drop(&mut self) {
         if self.mapped_len != 0 {
-            // SAFETY: `self.ptr` and `self.mapped_len` came from a successful
-            // `mmap` in `Discardable::new`, and `Drop` executes at most once.
-            #[allow(unsafe_code)]
-            unsafe {
-                let _ = libc::munmap(self.ptr.as_ptr().cast(), self.mapped_len);
-            }
+            os_free(self.ptr, self.mapped_len);
         }
     }
 }
@@ -515,8 +531,8 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_dontneed_never_returns_corrupted_data() {
-        // Stress copy-then-verify against a racing MADV_DONTNEED from another
+    fn concurrent_discard_never_returns_corrupted_data() {
+        // Stress copy-then-verify against a racing discard from another
         // thread: every `true` result must match the original bytes exactly.
         let ps = runtime_page_size().unwrap();
         let len = ps * 16;
@@ -525,18 +541,15 @@ mod tests {
 
         for _ in 0..32 {
             let mut d = Discardable::new(&data).unwrap();
-            let addr = d.ptr.as_ptr() as usize;
+            let ptr = d.ptr;
             let mapped = d.mapped_len;
+            let addr = ptr.as_ptr() as usize;
 
             std::thread::scope(|s| {
                 let handle = s.spawn(move || {
                     std::thread::yield_now();
-                    // SAFETY: `addr..addr + mapped` stays mapped until after
-                    // `thread::scope` joins this thread.
-                    #[allow(unsafe_code)]
-                    unsafe {
-                        libc::madvise(addr as *mut libc::c_void, mapped, libc::MADV_DONTNEED);
-                    }
+                    let p = NonNull::new(addr as *mut u8).unwrap();
+                    os_force_discard_range(p, 0, mapped);
                 });
                 for _ in 0..64 {
                     if d.read_range_checked(0, &mut dst) {

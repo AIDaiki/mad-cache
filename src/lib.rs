@@ -20,19 +20,81 @@
 //! memory. Reads copy the requested subslice and verify that the backing pages
 //! were not reclaimed.
 //!
-//! Two cache containers are provided:
+//! Two cache containers are provided at the crate root using the platform
+//! default backend:
 //! * [`HashCache`], backed by [`std::collections::HashMap`];
 //! * [`BTreeCache`], backed by [`std::collections::BTreeMap`].
 //!
-//! Both accept a runtime [`Policy`] ([`Policy::NoEviction`], [`Policy::Sieve`],
-//! or [`Policy::Lru`]) and support full-slice and subslice reads. All `unsafe`
-//! OS calls are confined to the internal `sys` module; the cache and eviction
-//! logic are `#![forbid(unsafe_code)]`.
+//! Specific platform backends are also exported under OS submodules (such as
+//! `linux::madvise`, and on macOS both `macos::madvise` and `macos::mach`) so
+//! callers and benchmarks can select or compare implementations directly.
+//!
+//! All `unsafe` OS calls are confined to the internal `sys` module; the cache
+//! and eviction logic are `#![forbid(unsafe_code)]`.
 
 mod cache;
 mod evict;
 mod sys;
 
-pub use cache::{BTreeCache, HashCache};
+use std::collections::hash_map::RandomState;
+
 pub use evict::{Limits, Policy};
-pub use sys::OutOfBounds;
+pub use sys::{Backend, DefaultBackend, OutOfBounds};
+
+/// Platform-default [`HashMap`](std::collections::HashMap)-backed cache.
+pub type HashCache<K, S = RandomState> = cache::HashCache<K, S, DefaultBackend>;
+
+/// Platform-default [`BTreeMap`](std::collections::BTreeMap)-backed cache.
+pub type BTreeCache<K> = cache::BTreeCache<K, DefaultBackend>;
+
+/// Backend-generic cache types for callers that parameterize over [`Backend`].
+pub mod generic {
+    pub use crate::cache::{BTreeCache, HashCache};
+}
+
+/// Linux / Android discardable-memory cache backends.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod linux {
+    /// Linux `mmap` + `madvise(..., MADV_FREE)` sentinel-verified backend.
+    pub mod madvise {
+        use std::collections::hash_map::RandomState;
+
+        /// Storage backend type for Linux `madvise(..., MADV_FREE)`.
+        pub type Backend = crate::sys::Madvise;
+
+        /// [`HashMap`](std::collections::HashMap)-backed cache using Linux
+        /// `madvise(..., MADV_FREE)`.
+        pub type HashCache<K, S = RandomState> = crate::cache::HashCache<K, S, Backend>;
+
+        /// [`BTreeMap`](std::collections::BTreeMap)-backed cache using Linux
+        /// `madvise(..., MADV_FREE)`.
+        pub type BTreeCache<K> = crate::cache::BTreeCache<K, Backend>;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_and_platform_aliases_infer_types() {
+        let mut h = HashCache::new(Policy::NoEviction);
+        h.insert("k", b"v").unwrap();
+        assert_eq!(h.get("k").as_deref(), Some(b"v".as_slice()));
+
+        let mut b = BTreeCache::new(Policy::NoEviction);
+        b.insert(1u32, b"v").unwrap();
+        assert_eq!(b.get(&1).as_deref(), Some(b"v".as_slice()));
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let mut lh = linux::madvise::HashCache::new(Policy::NoEviction);
+            lh.insert("k", b"v").unwrap();
+            assert_eq!(lh.get("k").as_deref(), Some(b"v".as_slice()));
+
+            let mut lb = linux::madvise::BTreeCache::new(Policy::NoEviction);
+            lb.insert(1u32, b"v").unwrap();
+            assert_eq!(lb.get(&1).as_deref(), Some(b"v".as_slice()));
+        }
+    }
+}

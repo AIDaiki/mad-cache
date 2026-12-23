@@ -92,18 +92,28 @@ planned in [plan.md](plan.md).
   push cold anonymous pages of other idle processes to swap (~`523 MiB`).
   Callers should bound large caches via `Limits::both` or `Limits::entries`.
 
+* **D11.** Share the sentinel-verified copy-then-verify engine in
+  `src/sys/madvise.rs` across Linux `madvise(MADV_FREE)`, macOS
+  `madvise(MADV_FREE_REUSABLE)`, and (later) Windows `VirtualAlloc(MEM_RESET)`
+  with only tiny per-OS allocation/advisory/discard hooks. In addition, keep
+  OS-native purgeable/offer backends (`src/sys/macos/mach.rs` and later
+  `src/sys/windows/offer.rs`) so all five implementations remain available.
+  Export each platform's backends under its OS submodule (`linux::madvise`,
+  `macos::madvise`, `macos::mach`, and later `windows::mem_reset`,
+  `windows::offer`) via a sealed `Backend` trait and generic `HashCache` /
+  `BTreeCache`, with a Cargo feature flag picking the platform default at the
+  crate root so benchmarks can decide the final default without losing any
+  backend (resolves Q1 and Q2's "either/or" framing: keep both and benchmark).
+
 ## Open questions
 
-* **Q1.** On macOS, should `src/sys/macos.rs` use Mach purgeable memory
-  (`vm_allocate(..., VM_FLAGS_PURGABLE)` + `vm_purgable_control`) or
-  `madvise(MADV_FREE_REUSABLE)` / `MADV_FREE_REUSE` with sentinels?
-  `vm_purgable_control` reports `VM_PURGABLE_EMPTY` explicitly without
-  sentinels, while `MADV_FREE_REUSABLE` avoids Mach-specific FFI. Needs manual
-  verification on macOS.
-* **Q2.** On Windows, should `src/sys/windows.rs` use `OfferVirtualMemory` /
-  `ReclaimVirtualMemory` (Windows 8.1+, explicit `ERROR_BUSY` detection and
-  `PAGE_NOACCESS` guard) or `VirtualAlloc(MEM_RESET)`? Needs manual
-  verification on Windows.
+* **Q1.** On macOS, between `macos::madvise` (`MADV_FREE_REUSABLE`) and
+  `macos::mach` (`mach_vm_purgable_control`), which should be the default
+  feature setting? Needs benchmarks on macOS (`examples/bench_backends.rs`).
+* **Q2.** On Windows, between `windows::mem_reset` (`VirtualAlloc(MEM_RESET)`)
+  and `windows::offer` (`OfferVirtualMemory`/`ReclaimVirtualMemory`), which
+  should be the default feature setting? Needs implementation and benchmarks
+  on Windows.
 
 ## Ideas
 
