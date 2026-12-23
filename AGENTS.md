@@ -33,6 +33,7 @@ discardable-memory primitives on macOS and Windows. Priorities, in order:
 | `docs/ideas.md`                      | Design decisions, open questions, and ideas       |
 | `docs/plan.md`                       | Ordered development plan                          |
 | `docs/research/eviction.md`          | Eviction strategy research behind D8 and D9       |
+| `docs/research/macos-backends.md`    | macOS 50-round `madvise` vs Mach benchmarks (D12) |
 | `docs/research/overcommit-256gib.md` | 256 GiB oversubscription test results (D10)       |
 | `hooks/commit-msg`                   | Commit hook adding Change-Id lines for Gerrit     |
 | `README.md`                          | User documentation                                |

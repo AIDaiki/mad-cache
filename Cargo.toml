@@ -28,9 +28,11 @@ categories = ["caching", "memory-management", "os"]
 # On OSes with multiple discardable-memory backends, both implementations are
 # always compiled and exported under their OS submodules; feature flags pick
 # which implementation backs the crate-root `HashCache` / `BTreeCache` aliases.
-# Disable default features (`default-features = false`) to use the shared
-# sentinel-based backend (`madvise` / `MEM_RESET`) by default everywhere.
-default = ["macos-mach"]
+# By default, macOS uses the shared `madvise(MADV_FREE_REUSABLE)` backend
+# (which outperformed `macos::mach` across almost all sizes and subslice reads
+# in `docs/research/macos-backends.md`); enable `macos-mach` to make the Mach
+# purgeable backend the crate-root default on macOS.
+default = []
 macos-mach = []
 
 [dependencies]

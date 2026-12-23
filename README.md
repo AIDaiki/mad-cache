@@ -30,11 +30,11 @@ automatically under memory pressure.
   (`mach_vm_allocate(..., VM_FLAGS_PURGABLE)` + `mach_vm_purgable_control`) is
   also provided alongside `madvise(MADV_FREE_REUSABLE)`, with Windows
   `OfferVirtualMemory`/`ReclaimVirtualMemory` planned similarly. Both macOS
-  backends are always exported under `mad_cache::macos::{madvise, mach}`; the
-  `macos-mach` Cargo feature (enabled by default) selects which backs the
-  crate-root `HashCache` / `BTreeCache` aliases. Disable default features
-  (`default-features = false`) to default to the shared sentinel backend
-  everywhere.
+  backends are always exported under `mad_cache::macos::{madvise, mach}`. By
+  default, macOS uses `macos::madvise` (which beat `macos::mach` across almost
+  all sizes and subslice reads in
+  [docs/research/macos-backends.md](docs/research/macos-backends.md)); enable
+  the `macos-mach` Cargo feature to make `macos::mach` the crate-root default.
 * **Isolated `unsafe`.** `Cargo.toml` denies `unsafe_code` and undocumented
   unsafe blocks; all `unsafe` OS calls live strictly inside `src/sys/`
   submodules (`madvise.rs`, `mach.rs`, and future Windows modules). All
@@ -108,10 +108,10 @@ the full measurements. For workloads with unbounded distinct keys, prefer
 
 `0.1.0` implements:
 * **Linux / Android:** `linux::madvise` (`MADV_FREE`), tested directly.
-* **macOS:** both `macos::madvise` (`MADV_FREE_REUSABLE`) and `macos::mach`
-  (`mach_vm_purgable_control`), ready for manual testing and benchmarking on
-  macOS (`cargo test`, `cargo test --no-default-features`, and
-  `cargo run --release --example bench_backends`).
+* **macOS:** both `macos::madvise` (`MADV_FREE_REUSABLE`, default) and
+  `macos::mach` (`mach_vm_purgable_control`, opt-in via `--features
+  macos-mach`), tested and benchmarked on macOS
+  ([docs/research/macos-backends.md](docs/research/macos-backends.md)).
 * **Windows:** planned (`windows::mem_reset` via `src/sys/madvise.rs` and
   `windows::offer` via `OfferVirtualMemory`/`ReclaimVirtualMemory`).
 
@@ -130,6 +130,8 @@ cargo test
 * [docs/plan.md](docs/plan.md): ordered development plan.
 * [docs/research/eviction.md](docs/research/eviction.md): eviction strategy
   analysis.
+* [docs/research/macos-backends.md](docs/research/macos-backends.md): macOS
+  50-round `madvise` vs Mach benchmark results.
 * [docs/research/overcommit-256gib.md](docs/research/overcommit-256gib.md):
   256 GiB oversubscription stress test and kernel measurements.
 

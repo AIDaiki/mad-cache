@@ -104,12 +104,23 @@ planned in [plan.md](plan.md).
   `BTreeCache`, with a Cargo feature flag picking the platform default at the
   crate root so benchmarks can decide the final default without losing any
   backend (resolves Q1 and Q2's "either/or" framing: keep both and benchmark).
+* **D12.** On macOS, default to `macos::madvise` (`MADV_FREE_REUSABLE`,
+  `default = []` in `Cargo.toml`) and keep `macos::mach`
+  (`mach_vm_purgable_control`, `VM_VOLATILE_GROUP_7`) exported under
+  `mad_cache::macos::mach` and selectable as default via `--features
+  macos-mach` (resolves Q1;
+  [research/macos-backends.md](research/macos-backends.md)). Measured over 50
+  interleaved rounds on macOS: `macos::mach` pays two Mach traps per read and
+  was slower than `macos::madvise` on every subslice read (`0.18×–0.80×`),
+  every small/medium full read (`0.25×` at 4 KiB, `0.78×` at 64 KiB, `0.99×` at
+  1 MiB), every all-zero insert (`0.17×–0.44×`), and tied/slightly slower on
+  non-zero inserts (`0.95×–1.00×`), winning only on `16 MiB` full reads by 4%
+  (`1.04×`, `20.83` vs `20.03 GiB/s`). Defaulting to `macos::madvise` gives
+  both higher performance on typical subslice/mixed workloads and a single
+  shared sentinel engine across Linux and macOS.
 
 ## Open questions
 
-* **Q1.** On macOS, between `macos::madvise` (`MADV_FREE_REUSABLE`) and
-  `macos::mach` (`mach_vm_purgable_control`), which should be the default
-  feature setting? Needs benchmarks on macOS (`examples/bench_backends.rs`).
 * **Q2.** On Windows, between `windows::mem_reset` (`VirtualAlloc(MEM_RESET)`)
   and `windows::offer` (`OfferVirtualMemory`/`ReclaimVirtualMemory`), which
   should be the default feature setting? Needs implementation and benchmarks
@@ -117,15 +128,25 @@ planned in [plan.md](plan.md).
 
 ## Ideas
 
-* **OS-1. macOS discardable-memory backend (`src/sys/macos.rs`).** Implement
-  the macOS platform module behind `sys::Discardable` and test on macOS
-  (resolves Q1).
-* **OS-2. Windows discardable-memory backend (`src/sys/windows.rs`).**
-  Implement the Windows platform module behind `sys::Discardable` and test on
-  Windows (resolves Q2).
+* **OS-2. Windows discardable-memory backends.** Implement
+  `VirtualAlloc(MEM_RESET)` in `src/sys/madvise.rs` and
+  `OfferVirtualMemory`/`ReclaimVirtualMemory` in `src/sys/win_offer.rs`,
+  export both under `mad_cache::windows`, and benchmark on Windows (Q2).
 * **API-1. Optional typed-value wrappers (post-`0.1.0`).** Thin wrappers or
   adapter traits for serializing/deserializing typed values on top of the raw
   `u8` slice cache.
 * **EVICT-1. Additional policies if needed (post-`0.1.0`).** Because `Policy`
   is `#[non_exhaustive]`, policies such as S3-FIFO or logical-byte accounting
   can be added without breaking callers.
+
+## Implemented
+
+* **OS-1. macOS discardable-memory backends.** Implemented `macos::madvise`
+  (`MADV_FREE_REUSABLE`) and `macos::mach` (`mach_vm_purgable_control`) in
+  "Add macOS madvise and Mach purgeable backends"
+  (I43cf9ab165cc761717405b32847e2106ae9a69e74d457232df5bcf4ac36965a4), refined
+  in "Fix macOS doc links, Mach volatile group, and bench purge handling"
+  (I27052e29c8effbe0e80a2a0e1c6ac94872e7bda758149be17d3479642b4b1537), and
+  defaulted to `macos::madvise` after 50-round benchmarks in "Default macOS to
+  madvise backend and record 50-round benchmarks"
+  (Idb19fd0ae6825850432c50814bc5c2b2344f5a46cb64d534bb1957582cacc32d) (D12).

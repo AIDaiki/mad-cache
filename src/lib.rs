@@ -76,9 +76,9 @@ pub mod linux {
 ///
 /// Both [`macos::madvise`] (`madvise(..., MADV_FREE_REUSABLE)`) and
 /// [`macos::mach`] (`mach_vm_allocate` + `mach_vm_purgable_control`) are
-/// always compiled and exported on macOS. The `macos-mach` Cargo feature
-/// (enabled by default) picks which implementation backs the crate-root
-/// [`crate::HashCache`] and [`crate::BTreeCache`] aliases.
+/// always compiled and exported on macOS. By default [`macos::madvise`] backs
+/// the crate-root [`crate::HashCache`] and [`crate::BTreeCache`] aliases;
+/// enabling the `macos-mach` Cargo feature selects [`macos::mach`] instead.
 #[cfg(target_os = "macos")]
 pub mod macos {
     /// macOS `mmap` + `madvise(..., MADV_FREE_REUSABLE)` sentinel-verified

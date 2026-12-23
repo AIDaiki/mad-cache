@@ -53,10 +53,12 @@ documented in [ideas.md](ideas.md).
   `src/sys/madvise.rs`) and Mach `mach_vm_purgable_control`
   (`src/sys/mach.rs`), both exported under `mad_cache::macos::{madvise,
   mach}` with Cargo feature `macos-mach` picking the default, plus a
-  cross-backend benchmark example (Q1, D11, OS-1). Implemented: "Add macOS
+  cross-backend benchmark example (Q1, D11, D12, OS-1). Done: "Add macOS
   madvise and Mach purgeable backends"
-  (I43cf9ab165cc761717405b32847e2106ae9a69e74d457232df5bcf4ac36965a4); pending
-  manual verification and benchmarking on macOS (Q1).
+  (I43cf9ab165cc761717405b32847e2106ae9a69e74d457232df5bcf4ac36965a4), verified
+  and benchmarked on macOS in "Default macOS to madvise backend and record
+  50-round benchmarks"
+  (Idb19fd0ae6825850432c50814bc5c2b2344f5a46cb64d534bb1957582cacc32d).
 - [ ] **2.2.** Windows backends: `VirtualAlloc(MEM_RESET)` (via shared
   `src/sys/madvise.rs`) and `OfferVirtualMemory` / `ReclaimVirtualMemory`
   (`src/sys/win_offer.rs`), both exported under `mad_cache::windows` with
