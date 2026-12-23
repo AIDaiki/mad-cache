@@ -31,7 +31,6 @@ pub(crate) const EMPTY_ENTRY_OVERHEAD: usize = 128;
 /// Non-empty entries are charged their exact page-rounded `mapped_len` (at
 /// least one OS page, >= 4 KiB). Empty entries (`mapped_len == 0`) are charged
 /// [`EMPTY_ENTRY_OVERHEAD`].
-#[allow(dead_code)] // Consumed by the cache wrappers added in the next CL.
 pub(crate) const fn entry_cost(mapped_len: usize) -> usize {
     if mapped_len > EMPTY_ENTRY_OVERHEAD {
         mapped_len
@@ -398,7 +397,6 @@ impl<K> SlotList<K> {
 /// Internal runtime-dispatched eviction state shared by `HashCache` and
 /// `BTreeCache`.
 #[derive(Debug)]
-#[allow(dead_code)] // Consumed by the cache wrappers added in the next CL.
 pub(crate) struct Evictor<K>(EvictorInner<K>);
 
 #[derive(Debug)]
@@ -415,7 +413,6 @@ enum EvictorInner<K> {
     },
 }
 
-#[allow(dead_code)] // Consumed by the cache wrappers added in the next CL.
 impl<K> Evictor<K> {
     /// Creates an evictor implementing `policy`.
     pub(crate) fn new(policy: Policy) -> Self {

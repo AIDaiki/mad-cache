@@ -31,9 +31,11 @@ documented in [ideas.md](ideas.md).
   unit and randomized tests (D3, D8, D9). Done: "Add safe eviction policies:
   NoEviction, Sieve, and Lru"
   (Ia74a000ac6e9816573955919f65ef370f52ab27ff9a7022fb59130571e54059e).
-- [ ] **1.5.** Implement 100%-safe `HashCache<K, S>` and `BTreeCache<K>`
+- [x] **1.5.** Implement 100%-safe `HashCache<K, S>` and `BTreeCache<K>`
   wrappers with full-slice and subslice reads, `Borrow<Q>` lookups, lazy
   kernel-reclamation removal, and documentation/examples (D3, D4, D5, D6, D9).
+  Done: "Add HashCache and BTreeCache with subslice reads"
+  (Ib4ab2b4e322041d167a2dda26887f4963cc5305eca8bb114ab92deca98a2e89d).
 
 ## Phase 2: macOS and Windows backends
 

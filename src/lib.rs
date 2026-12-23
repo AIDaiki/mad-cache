@@ -19,9 +19,20 @@
 //! reclaim under memory pressure, while book-keeping structures live in normal
 //! memory. Reads copy the requested subslice and verify that the backing pages
 //! were not reclaimed.
+//!
+//! Two cache containers are provided:
+//! * [`HashCache`], backed by [`std::collections::HashMap`];
+//! * [`BTreeCache`], backed by [`std::collections::BTreeMap`].
+//!
+//! Both accept a runtime [`Policy`] ([`Policy::NoEviction`], [`Policy::Sieve`],
+//! or [`Policy::Lru`]) and support full-slice and subslice reads. All `unsafe`
+//! OS calls are confined to the internal `sys` module; the cache and eviction
+//! logic are `#![forbid(unsafe_code)]`.
 
+mod cache;
 mod evict;
 mod sys;
 
+pub use cache::{BTreeCache, HashCache};
 pub use evict::{Limits, Policy};
 pub use sys::OutOfBounds;

@@ -68,7 +68,6 @@ impl std::error::Error for OutOfBounds {}
 #[derive(Debug)]
 pub(crate) struct Discardable(imp::Discardable);
 
-#[allow(dead_code)] // Consumed by the cache layer added in subsequent CLs.
 impl Discardable {
     /// Returns the OS-mapped byte length that a slice of `len` logical bytes
     /// would occupy (`0` for `len == 0`, otherwise rounded up to the OS page
@@ -90,20 +89,10 @@ impl Discardable {
         self.0.len()
     }
 
-    /// Returns `true` if the cached slice is empty.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.len() == 0
-    }
-
     /// Returns the OS-mapped byte size of the discardable region (page-rounded,
     /// or `0` for an empty slice).
     pub(crate) fn mapped_len(&self) -> usize {
         self.0.mapped_len()
-    }
-
-    /// Returns the auxiliary heap metadata size in normal memory (in bytes).
-    pub(crate) fn meta_bytes(&self) -> usize {
-        self.0.meta_bytes()
     }
 
     /// Copies `self[offset..offset + dst.len()]` into `dst` and verifies that

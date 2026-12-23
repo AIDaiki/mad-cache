@@ -124,7 +124,6 @@ impl fmt::Debug for Discardable {
     }
 }
 
-#[allow(dead_code)] // Consumed via `sys::Discardable` in subsequent CLs.
 impl Discardable {
     /// Returns the page-aligned mapping size required for `len` bytes.
     pub(crate) fn mapped_len_for(len: usize) -> io::Result<usize> {
@@ -251,6 +250,7 @@ impl Discardable {
     }
 
     /// Returns the heap memory used by the sentinel table in bytes.
+    #[cfg(test)]
     pub(crate) fn meta_bytes(&self) -> usize {
         self.sentinels.len() * size_of::<u16>()
     }
