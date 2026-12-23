@@ -36,6 +36,11 @@ documented in [ideas.md](ideas.md).
   kernel-reclamation removal, and documentation/examples (D3, D4, D5, D6, D9).
   Done: "Add HashCache and BTreeCache with subslice reads"
   (Ib4ab2b4e322041d167a2dda26887f4963cc5305eca8bb114ab92deca98a2e89d).
+- [x] **1.6.** Add 256 GiB oversubscription stress test
+  (`examples/stress_256gib.rs`), run it beyond host RAM + swap, and document
+  behavior and caveats (D10). Done: "Add 256 GiB oversubscription stress test
+  and document results"
+  (I78a1381af8db1a2ed0f6eb2ab244eb4ba5d66efa7c800b8c07995eee31f72c9f).
 
 ## Phase 2: macOS and Windows backends
 
@@ -47,3 +52,5 @@ documented in [ideas.md](ideas.md).
 ## Revisions
 
 * 2026-12-23: initial plan created for `mad-cache` `0.1.0`.
+* 2026-12-23: added and completed step 1.6 (256 GiB oversubscription stress
+  test and Linux behavior documentation, D10).

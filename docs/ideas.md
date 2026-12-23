@@ -75,6 +75,22 @@ planned in [plan.md](plan.md).
   before mapping the replacement. Lazy kernel reclamation detected on `get`
   unlinks the dead entry in O(1) (advancing the SIEVE hand if it pointed at
   the dead slot).
+* **D10.** Oversubscribing RAM + swap with `Policy::NoEviction` is supported on
+  default Linux (`vm.overcommit_memory = 0`) without data corruption, OOM
+  kills, or swapping cached pages, but is **not advised unbounded** for large
+  or unbounded key spaces
+  ([research/overcommit-256gib.md](research/overcommit-256gib.md)). Measured
+  with `examples/stress_256gib.rs` inserting `256 GiB` (`16,384 × 16 MiB`) on a
+  `94.3 GiB` RAM + `93.2 GiB` swap host (`187.5 GiB` combined): `183.4 GiB`
+  was discarded cleanly via `pglazyfreed`, `ProcSwap` stayed at `0.0 MiB`, and
+  all `4,526` surviving chunks (`70.7 GiB`) verified bit-exact. Unbounded use
+  is nonetheless discouraged because stale entries retain ~`2.0 MiB/GiB` of
+  pinned kernel `VmPTE` (`513.3 MiB` at `256 GiB`), `0.5 MiB/GiB` of heap
+  sentinel tables on 4 KiB pages (`128 MiB`), VMAs against `vm.max_map_count`,
+  and `Committed_AS` (which fails with `ENOMEM` under
+  `vm.overcommit_memory = 2`); it also displaces host disk page cache and can
+  push cold anonymous pages of other idle processes to swap (~`523 MiB`).
+  Callers should bound large caches via `Limits::both` or `Limits::entries`.
 
 ## Open questions
 

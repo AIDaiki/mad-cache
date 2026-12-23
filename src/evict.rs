@@ -102,9 +102,19 @@ pub enum Policy {
     /// Never evict proactively.
     ///
     /// Entries leave the cache only when explicitly removed, overwritten, or
-    /// lazily removed after OS page reclamation is detected on read. Note that
-    /// inserting unbounded distinct keys without reading them back will grow
-    /// normal-memory metadata and OS mapping counts without bound.
+    /// lazily removed after OS page reclamation is detected on read.
+    ///
+    /// On Linux with default heuristic overcommit (`vm.overcommit_memory = 0`),
+    /// inserting more data than physical RAM and swap combined works without
+    /// swapping cached pages or corrupting data, because the kernel discards
+    /// `MADV_FREE` frames cleanly. However, unbounded `NoEviction` is **not
+    /// advised** for large or unbounded key streams: unreclaimed entries still
+    /// hold kernel page tables (~2 MiB/GiB of `VmSize`), normal-memory sentinel
+    /// tables (~0.5 MiB/GiB on 4 KiB pages), VMAs counted toward
+    /// `vm.max_map_count`, and `Committed_AS` (which hits `ENOMEM` under
+    /// `vm.overcommit_memory = 2`). Use [`Policy::Sieve`] or [`Policy::Lru`]
+    /// with [`Limits::entries`] or [`Limits::both`] when the key set is not
+    /// naturally bounded.
     NoEviction,
     /// SIEVE eviction (Zhang et al., NSDI '24) within the given [`Limits`].
     ///

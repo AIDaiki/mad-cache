@@ -56,6 +56,42 @@ ordered.insert(1u64, b"hello").unwrap();
 assert_eq!(ordered.get(&1).as_deref(), Some(b"hello".as_slice()));
 ```
 
+## Oversubscribing RAM (256 GiB stress test)
+
+Inserting more data than physical RAM and swap combined **works safely on
+default Linux (`vm.overcommit_memory = 0`), but running `Policy::NoEviction`
+unbounded is not advised for large or unbounded key spaces.**
+
+Tested with `cargo run --release --example stress_256gib` inserting `256 GiB`
+(`16,384 × 16 MiB` chunks, `Policy::NoEviction`) on Linux 7.3 (`94.3 GiB` RAM +
+`93.2 GiB` swap = `187.5 GiB`, `systemd-oomd` active):
+
+* **What held up:** all `256 GiB` inserted with `0` errors and `0` OOM kills;
+  `183.4 GiB` was cleanly discarded via `pglazyfreed` with **`0.0 MiB` process
+  swap**; steady-state RSS stayed at `~73 GiB` (`MemAvailable` at `~81.5 GiB`);
+  and all `4,526` surviving full hits (`70.7 GiB`) and `573` subslice hits
+  verified bit-exact (`0` corruptions).
+* **Why unbounded `Policy::NoEviction` is still not advised:**
+  1. **Kernel page tables (`VmPTE`)** are not freed by `MADV_FREE` reclaim and
+     grow at ~`2.0 MiB/GiB` (`513.3 MiB` at `256 GiB`) until dead entries are
+     lazily detected or removed.
+  2. **Sentinel metadata** in normal heap memory grows at `0.5 MiB/GiB` on
+     4 KiB pages (`128 MiB` at `256 GiB`) until dead entries are removed.
+  3. **Strict overcommit (`vm.overcommit_memory = 2`)** rejects `mmap` with
+     `ENOMEM` once `Committed_AS` reaches `CommitLimit` (`Committed_AS` reached
+     `280.3 GiB` vs `140.4 GiB` `CommitLimit` during the test).
+  4. **VMA limits (`vm.max_map_count`)** default to `65,530` on many Linux
+     hosts, capping total live mappings unless bounded by `Limits::entries`.
+  5. **Host side effects:** `MADV_FREE` competes on the file LRU (displacing
+     host disk cache from `75.0 GiB` to `8.8 GiB`) and under `swappiness = 60`
+     caused `~523 MiB` of other idle processes' cold anonymous pages to swap
+     out.
+
+See [docs/research/overcommit-256gib.md](docs/research/overcommit-256gib.md) for
+the full measurements. For workloads with unbounded distinct keys, prefer
+`Policy::Sieve(Limits::both(...))` or `Policy::Lru(Limits::both(...))` — or
+`Limits::entries(...)` when leaving physical RAM management to the OS.
+
 ## Status
 
 `0.1.0` implements the Linux backend (`src/sys/linux.rs`), safe eviction
@@ -77,6 +113,8 @@ cargo test
 * [docs/plan.md](docs/plan.md): ordered development plan.
 * [docs/research/eviction.md](docs/research/eviction.md): eviction strategy
   analysis.
+* [docs/research/overcommit-256gib.md](docs/research/overcommit-256gib.md):
+  256 GiB oversubscription stress test and kernel measurements.
 
 ## License
 
