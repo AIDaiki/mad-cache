@@ -23,6 +23,8 @@ discardable-memory primitives on macOS and Windows. Priorities, in order:
 | ------------------ | ------------------------------------------------- |
 | `Cargo.toml`       | Crate manifest (`mad-cache` library)              |
 | `src/lib.rs`       | Library root                                      |
+| `src/sys.rs`       | Safe facade over OS discardable-memory backends   |
+| `src/sys/linux.rs` | Linux `mmap` + `madvise(MADV_FREE)` backend       |
 | `hooks/commit-msg` | Commit hook adding Change-Id lines for Gerrit     |
 | `README.md`        | User documentation                                |
 | `AGENTS.md`        | This file                                         |

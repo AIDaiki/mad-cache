@@ -26,6 +26,9 @@ categories = ["caching", "memory-management", "os"]
 
 [dependencies]
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.192"
+
 [lints.rust]
 missing_docs = "warn"
 unsafe_code = "deny"

@@ -19,3 +19,7 @@
 //! reclaim under memory pressure, while book-keeping structures live in normal
 //! memory. Reads copy the requested subslice and verify that the backing pages
 //! were not reclaimed.
+
+mod sys;
+
+pub use sys::OutOfBounds;

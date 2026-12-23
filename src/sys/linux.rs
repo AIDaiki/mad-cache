@@ -1,0 +1,552 @@
+// Copyright (C) 2026 Igor Pavlychev
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Linux discardable memory backed by anonymous `mmap` + `madvise(MADV_FREE)`.
+//!
+//! Because Linux reclaims `MADV_FREE` pages asynchronously (potentially even
+//! mid-`memcpy`) and maps reclaimed pages to zeros without reporting a flag,
+//! each page stores the `u16` byte offset of one non-zero aligned `usize` word
+//! on that page. An offset of `0xffff` marks an all-zero page, which requires
+//! no verification because a reclaimed zero page is indistinguishable from the
+//! original.
+//!
+//! Reads use a copy-then-verify strategy: copy the requested subslice first,
+//! issue an `AcqRel` memory fence so all copy loads complete before any
+//! sentinel load, and then volatile-read each touched page's sentinel word.
+//! Because reclamation is one-way (a reclaimed page never regains its old
+//! non-zero data), a non-zero sentinel after the copy guarantees the copied
+//! bytes from that page are intact.
+
+use std::fmt;
+use std::io;
+use std::ptr::{self, NonNull};
+use std::sync::OnceLock;
+use std::sync::atomic::{self, Ordering};
+
+/// Largest OS page size supported by the `u16` sentinel offset encoding.
+///
+/// For any page size up to 64 KiB and `size_of::<usize>() >= 4`, every aligned
+/// `usize` word begins at byte offset `<= 65536 - size_of::<usize>()` (at most
+/// `0xfffc`), so `0xffff` can never be a valid sentinel word offset.
+const MAX_PAGE_SIZE: usize = 65536;
+
+/// Sentinel value indicating that every byte on a page is zero.
+const ZERO_PAGE_SENTINEL: u16 = u16::MAX;
+
+/// Size of a machine word used for sentinel scanning and verification.
+const WORD_SIZE: usize = size_of::<usize>();
+
+/// Returns the runtime OS page size, validated to be a power of two in
+/// `[size_of::<usize>(), 65536]`.
+fn runtime_page_size() -> io::Result<usize> {
+    static PAGE_SIZE: OnceLock<Result<usize, &'static str>> = OnceLock::new();
+    let res = *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions and is thread-safe.
+        #[allow(unsafe_code)]
+        let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let Ok(ps) = usize::try_from(raw) else {
+            return Err("sysconf(_SC_PAGESIZE) returned an invalid page size");
+        };
+        if !ps.is_power_of_two() || !(WORD_SIZE..=MAX_PAGE_SIZE).contains(&ps) {
+            return Err("OS page size is outside the supported range (word size..=64 KiB)");
+        }
+        Ok(ps)
+    });
+    res.map_err(|msg| io::Error::new(io::ErrorKind::Unsupported, msg))
+}
+
+/// Finds the byte offset of the first non-zero aligned `usize` word in a page
+/// whose initialized prefix is `chunk` (with any remaining bytes up to the
+/// page size zero-padded).
+///
+/// Returns [`ZERO_PAGE_SENTINEL`] (`0xffff`) if every byte in `chunk` is zero.
+fn find_sentinel(chunk: &[u8]) -> u16 {
+    debug_assert!(chunk.len() <= MAX_PAGE_SIZE);
+    let (words, rem) = chunk.as_chunks::<WORD_SIZE>();
+    for (word_idx, &word_bytes) in words.iter().enumerate() {
+        if usize::from_ne_bytes(word_bytes) != 0 {
+            return (word_idx * WORD_SIZE) as u16;
+        }
+    }
+    if rem.iter().any(|&b| b != 0) {
+        // The non-zero trailing byte lies inside the aligned `usize` word
+        // starting at `words.len() * WORD_SIZE`, whose remaining bytes in the
+        // page are zero-padded.
+        return (words.len() * WORD_SIZE) as u16;
+    }
+    ZERO_PAGE_SENTINEL
+}
+
+/// Linux `mmap` + `madvise(MADV_FREE)` discardable byte buffer.
+pub(crate) struct Discardable {
+    /// Base pointer of the anonymous mapping, or dangling when `mapped_len == 0`.
+    ptr: NonNull<u8>,
+    /// Logical length of the stored byte slice.
+    len: usize,
+    /// Length of the `mmap` allocation in bytes (multiple of `page_size`, or 0).
+    mapped_len: usize,
+    /// Runtime page size in bytes.
+    page_size: usize,
+    /// Per-page byte offset of a non-zero aligned `usize` word, or
+    /// [`ZERO_PAGE_SENTINEL`] for all-zero pages.
+    sentinels: Box<[u16]>,
+}
+
+// SAFETY: `Discardable` uniquely owns its anonymous `mmap` allocation and
+// `munmap` may be invoked from any thread.
+#[allow(unsafe_code)]
+unsafe impl Send for Discardable {}
+
+// SAFETY: Shared references only read immutable metadata; all reads from the
+// mapping require `&mut self`, preventing unsynchronized concurrent access.
+#[allow(unsafe_code)]
+unsafe impl Sync for Discardable {}
+
+impl fmt::Debug for Discardable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Discardable")
+            .field("len", &self.len)
+            .field("mapped_len", &self.mapped_len)
+            .field("page_size", &self.page_size)
+            .field("pages", &self.sentinels.len())
+            .finish()
+    }
+}
+
+#[allow(dead_code)] // Consumed via `sys::Discardable` in subsequent CLs.
+impl Discardable {
+    /// Returns the page-aligned mapping size required for `len` bytes.
+    pub(crate) fn mapped_len_for(len: usize) -> io::Result<usize> {
+        let page_size = runtime_page_size()?;
+        if len == 0 {
+            return Ok(0);
+        }
+        let mapped_len = len.checked_next_multiple_of(page_size).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "slice length overflows page alignment",
+            )
+        })?;
+        if mapped_len > isize::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "mapped slice length exceeds isize::MAX",
+            ));
+        }
+        Ok(mapped_len)
+    }
+
+    /// Allocates an anonymous `mmap` region holding `data`, records per-page
+    /// sentinels, and advises the kernel with `MADV_FREE`.
+    pub(crate) fn new(data: &[u8]) -> io::Result<Self> {
+        let page_size = runtime_page_size()?;
+        let mapped_len = Self::mapped_len_for(data.len())?;
+        if mapped_len == 0 {
+            return Ok(Self {
+                ptr: NonNull::dangling(),
+                len: 0,
+                mapped_len: 0,
+                page_size,
+                sentinels: Box::new([]),
+            });
+        }
+        let num_pages = mapped_len / page_size;
+
+        // Compute sentinels and reserve normal-memory metadata before mapping
+        // so OOM here never leaves a transient mmap.
+        let mut sentinels = Vec::new();
+        sentinels.try_reserve_exact(num_pages).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "failed to allocate page sentinel table",
+            )
+        })?;
+        for chunk in data.chunks(page_size) {
+            sentinels.push(find_sentinel(chunk));
+        }
+
+        // SAFETY: `mapped_len` is non-zero and page-aligned; requesting an
+        // anonymous private read/write mapping with `addr = NULL` and `fd = -1`
+        // is always valid on Linux.
+        #[allow(unsafe_code)]
+        let raw = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                mapped_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let ptr = NonNull::new(raw.cast::<u8>())
+            .ok_or_else(|| io::Error::other("mmap succeeded with null pointer"))?;
+
+        // Construct `Self` immediately so `Drop` unmaps the region if `madvise`
+        // fails.
+        let buf = Self {
+            ptr,
+            len: data.len(),
+            mapped_len,
+            page_size,
+            sentinels: sentinels.into_boxed_slice(),
+        };
+
+        // Copy only non-zero pages into the freshly mapped anonymous memory.
+        // All-zero pages remain untouched (zero-filled by the OS without
+        // faulting in physical frames).
+        for (page_idx, (chunk, &sentinel)) in
+            data.chunks(page_size).zip(buf.sentinels.iter()).enumerate()
+        {
+            if sentinel == ZERO_PAGE_SENTINEL {
+                continue;
+            }
+            let dst_offset = page_idx * page_size;
+            // SAFETY: `dst_offset + chunk.len() <= data.len() <= mapped_len`,
+            // the mapping is writable and disjoint from `data`, and `ptr` is
+            // valid for `mapped_len` bytes.
+            #[allow(unsafe_code)]
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    chunk.as_ptr(),
+                    buf.ptr.as_ptr().add(dst_offset),
+                    chunk.len(),
+                );
+            }
+        }
+
+        // SAFETY: `buf.ptr` is page-aligned and valid for `buf.mapped_len`
+        // bytes of anonymous private memory.
+        #[allow(unsafe_code)]
+        let rc = unsafe { libc::madvise(buf.ptr.as_ptr().cast(), buf.mapped_len, libc::MADV_FREE) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        Ok(buf)
+    }
+
+    /// Returns the logical byte length of the stored slice.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns the OS-mapped byte length of the discardable region.
+    pub(crate) fn mapped_len(&self) -> usize {
+        self.mapped_len
+    }
+
+    /// Returns the heap memory used by the sentinel table in bytes.
+    pub(crate) fn meta_bytes(&self) -> usize {
+        self.sentinels.len() * size_of::<u16>()
+    }
+
+    /// Copies `offset..offset + dst.len()` into `dst` and verifies all touched
+    /// pages. Caller must have already verified `offset + dst.len() <= self.len`.
+    pub(crate) fn read_range_checked(&mut self, offset: usize, dst: &mut [u8]) -> bool {
+        debug_assert!(offset.checked_add(dst.len()).is_some_and(|e| e <= self.len));
+        if dst.is_empty() {
+            return true;
+        }
+        let end = offset + dst.len();
+
+        // Copy first using raw pointers (never creating a `&[u8]` to
+        // `MADV_FREE` memory, whose bytes may be replaced with zeros by the
+        // kernel at any moment).
+        //
+        // SAFETY: `offset + dst.len() <= self.len <= self.mapped_len`, the
+        // mapping is readable and disjoint from `dst`, and `self.ptr` is valid
+        // for `self.mapped_len` bytes.
+        #[allow(unsafe_code)]
+        unsafe {
+            ptr::copy_nonoverlapping(self.ptr.as_ptr().add(offset), dst.as_mut_ptr(), dst.len());
+        }
+
+        // Order all copy loads strictly before all sentinel loads, both in the
+        // compiler and on weakly-ordered CPUs (e.g. AArch64 hardware TLBI ISH).
+        atomic::fence(Ordering::AcqRel);
+
+        let first_page = offset / self.page_size;
+        let last_page = (end - 1) / self.page_size;
+        for page_idx in first_page..=last_page {
+            let sentinel = self.sentinels[page_idx];
+            if sentinel == ZERO_PAGE_SENTINEL {
+                continue;
+            }
+            let word_offset = page_idx * self.page_size + usize::from(sentinel);
+            debug_assert!(word_offset.is_multiple_of(WORD_SIZE));
+            debug_assert!(word_offset + WORD_SIZE <= self.mapped_len);
+
+            // SAFETY: `self.ptr` is page-aligned (hence `WORD_SIZE`-aligned),
+            // `word_offset` is a multiple of `WORD_SIZE` with
+            // `word_offset + WORD_SIZE <= self.mapped_len`, and `read_volatile`
+            // forces a fresh load from memory after the fence rather than
+            // reusing values observed during the copy.
+            #[allow(unsafe_code)]
+            let word =
+                unsafe { ptr::read_volatile(self.ptr.as_ptr().add(word_offset).cast::<usize>()) };
+            if word == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Discards all backing pages immediately via `MADV_DONTNEED` for testing.
+    #[cfg(test)]
+    pub(crate) fn force_discard(&mut self) {
+        if self.mapped_len == 0 {
+            return;
+        }
+        // SAFETY: `self.ptr` is page-aligned and valid for `self.mapped_len`
+        // bytes of anonymous private memory.
+        #[allow(unsafe_code)]
+        let rc = unsafe {
+            libc::madvise(
+                self.ptr.as_ptr().cast(),
+                self.mapped_len,
+                libc::MADV_DONTNEED,
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "madvise(MADV_DONTNEED) failed: {}",
+            io::Error::last_os_error()
+        );
+    }
+
+    /// Discards a single backing page immediately via `MADV_DONTNEED` for testing.
+    #[cfg(test)]
+    pub(crate) fn force_discard_page(&mut self, page_index: usize) {
+        assert!(page_index < self.sentinels.len());
+        let byte_offset = page_index * self.page_size;
+        // SAFETY: `byte_offset` is page-aligned and
+        // `byte_offset + self.page_size <= self.mapped_len`.
+        #[allow(unsafe_code)]
+        let rc = unsafe {
+            libc::madvise(
+                self.ptr.as_ptr().add(byte_offset).cast(),
+                self.page_size,
+                libc::MADV_DONTNEED,
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "madvise(MADV_DONTNEED) failed: {}",
+            io::Error::last_os_error()
+        );
+    }
+
+    /// Returns the runtime OS page size used for this mapping.
+    #[cfg(test)]
+    pub(crate) fn page_size(&self) -> usize {
+        self.page_size
+    }
+}
+
+impl Drop for Discardable {
+    fn drop(&mut self) {
+        if self.mapped_len != 0 {
+            // SAFETY: `self.ptr` and `self.mapped_len` came from a successful
+            // `mmap` in `Discardable::new`, and `Drop` executes at most once.
+            #[allow(unsafe_code)]
+            unsafe {
+                let _ = libc::munmap(self.ptr.as_ptr().cast(), self.mapped_len);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_sentinel_all_zero_pages_up_to_64k() {
+        for size in [1, 7, 8, 4096, 16384, 65536] {
+            let zeros = vec![0u8; size];
+            assert_eq!(find_sentinel(&zeros), ZERO_PAGE_SENTINEL);
+        }
+    }
+
+    #[test]
+    fn find_sentinel_last_byte_of_64k_page_never_collides_with_ffff() {
+        for page_size in [4096usize, 16384, 65536] {
+            let mut page = vec![0u8; page_size];
+            page[page_size - 1] = 0x80;
+            let off = find_sentinel(&page);
+            assert_ne!(off, ZERO_PAGE_SENTINEL);
+            assert_eq!(usize::from(off), page_size - WORD_SIZE);
+            assert_eq!(usize::from(off) % WORD_SIZE, 0);
+        }
+    }
+
+    #[test]
+    fn find_sentinel_partial_pages_and_unaligned_tail() {
+        for len in 1..=WORD_SIZE * 2 + 3 {
+            let mut buf = vec![0u8; len];
+            buf[len - 1] = 1;
+            let off = find_sentinel(&buf);
+            assert_ne!(off, ZERO_PAGE_SENTINEL);
+            let expected = ((len - 1) / WORD_SIZE) * WORD_SIZE;
+            assert_eq!(usize::from(off), expected);
+            assert_eq!(usize::from(off) % WORD_SIZE, 0);
+        }
+    }
+
+    #[test]
+    fn empty_slice_does_not_map_or_panic() {
+        let mut d = Discardable::new(&[]).unwrap();
+        assert_eq!(d.len(), 0);
+        assert_eq!(d.mapped_len(), 0);
+        assert_eq!(d.meta_bytes(), 0);
+        let mut dst = [];
+        assert!(d.read_range_checked(0, &mut dst));
+        d.force_discard();
+        assert!(d.read_range_checked(0, &mut dst));
+    }
+
+    #[test]
+    fn one_byte_slice_roundtrip_and_discard() {
+        let mut d = Discardable::new(&[0x5a]).unwrap();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d.mapped_len(), d.page_size());
+        let mut dst = [0u8; 1];
+        assert!(d.read_range_checked(0, &mut dst));
+        assert_eq!(dst, [0x5a]);
+
+        d.force_discard();
+        assert!(!d.read_range_checked(0, &mut dst));
+    }
+
+    #[test]
+    fn one_zero_byte_slice_survives_discard() {
+        let mut d = Discardable::new(&[0u8]).unwrap();
+        assert_eq!(d.sentinels.as_ref(), &[ZERO_PAGE_SENTINEL]);
+        d.force_discard();
+        let mut dst = [0xffu8; 1];
+        assert!(d.read_range_checked(0, &mut dst));
+        assert_eq!(dst, [0]);
+    }
+
+    #[test]
+    fn multi_page_subslice_and_partial_page_discard() {
+        let ps = runtime_page_size().unwrap();
+        // 4 pages: non-zero, all-zero, non-zero (last byte only), non-zero partial
+        let mut data = vec![0u8; ps * 3 + 17];
+        data[0..128].fill(0x11);
+        // page 1 left all zeros
+        data[ps * 3 - 1] = 0x22; // very last byte of page 2
+        data[ps * 3 + 16] = 0x33; // very last byte of partial page 3
+
+        let mut d = Discardable::new(&data).unwrap();
+        assert_eq!(d.sentinels.len(), 4);
+        assert_eq!(d.sentinels[0], 0);
+        assert_eq!(d.sentinels[1], ZERO_PAGE_SENTINEL);
+        assert_eq!(usize::from(d.sentinels[2]), ps - WORD_SIZE);
+        assert_eq!(usize::from(d.sentinels[3]), (16 / WORD_SIZE) * WORD_SIZE);
+
+        // Full read matches.
+        let mut all = vec![0u8; data.len()];
+        assert!(d.read_range_checked(0, &mut all));
+        assert_eq!(all, data);
+
+        // Discard all-zero page 1: everything still succeeds!
+        d.force_discard_page(1);
+        let mut p1 = vec![0xffu8; ps];
+        assert!(d.read_range_checked(ps, &mut p1));
+        assert!(p1.iter().all(|&b| b == 0));
+
+        // Discard page 2: reads touching page 2 fail, while reads on pages 0, 1, 3 succeed.
+        d.force_discard_page(2);
+        let mut p0 = vec![0u8; ps];
+        assert!(d.read_range_checked(0, &mut p0));
+        assert_eq!(p0, data[..ps]);
+
+        let mut p3 = vec![0u8; 17];
+        assert!(d.read_range_checked(ps * 3, &mut p3));
+        assert_eq!(p3, data[ps * 3..]);
+
+        // Range strictly inside page 2 fails.
+        let mut byte = [0u8; 1];
+        assert!(!d.read_range_checked(ps * 2, &mut byte));
+        // Range crossing boundary from page 1 into page 2 fails.
+        let mut cross = [0u8; 4];
+        assert!(!d.read_range_checked(ps * 2 - 2, &mut cross));
+        // Range crossing boundary from page 2 into page 3 fails.
+        assert!(!d.read_range_checked(ps * 3 - 2, &mut cross));
+    }
+
+    #[test]
+    fn unaligned_input_slice_spanning_pages() {
+        let ps = runtime_page_size().unwrap();
+        let mut backing = vec![0u8; ps * 2 + 13];
+        for (i, b) in backing.iter_mut().enumerate() {
+            *b = ((i * 7 + 3) % 255 + 1) as u8;
+        }
+        // Take a slice starting at odd offsets (1, 3, 7) to ensure no
+        // alignment assumptions exist on caller input.
+        for start in [1usize, 3, 7] {
+            let slice = &backing[start..start + ps + 5];
+            let mut d = Discardable::new(slice).unwrap();
+            assert_eq!(d.len(), slice.len());
+            let mut dst = vec![0u8; slice.len()];
+            assert!(d.read_range_checked(0, &mut dst));
+            assert_eq!(dst, slice);
+            d.force_discard_page(1);
+            assert!(!d.read_range_checked(ps, &mut dst[..5]));
+        }
+    }
+
+    #[test]
+    fn concurrent_dontneed_never_returns_corrupted_data() {
+        // Stress copy-then-verify against a racing MADV_DONTNEED from another
+        // thread: every `true` result must match the original bytes exactly.
+        let ps = runtime_page_size().unwrap();
+        let len = ps * 16;
+        let data: Vec<u8> = (0..len).map(|i| ((i % 251) + 1) as u8).collect();
+        let mut dst = vec![0u8; len];
+
+        for _ in 0..32 {
+            let mut d = Discardable::new(&data).unwrap();
+            let addr = d.ptr.as_ptr() as usize;
+            let mapped = d.mapped_len;
+
+            std::thread::scope(|s| {
+                let handle = s.spawn(move || {
+                    std::thread::yield_now();
+                    // SAFETY: `addr..addr + mapped` stays mapped until after
+                    // `thread::scope` joins this thread.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        libc::madvise(addr as *mut libc::c_void, mapped, libc::MADV_DONTNEED);
+                    }
+                });
+                for _ in 0..64 {
+                    if d.read_range_checked(0, &mut dst) {
+                        assert_eq!(dst, data);
+                    } else {
+                        break;
+                    }
+                }
+                handle.join().unwrap();
+            });
+        }
+    }
+}
