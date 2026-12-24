@@ -21,8 +21,10 @@ authors = ["Igor Pavlychev <zdemia@mail.ru>"]
 description = "OS-reclaimable byte-slice cache using madvise(MADV_FREE) and OS equivalents"
 license = "Apache-2.0"
 readme = "README.md"
+repository = "https://github.com/AIDaiki/mad-cache"
 keywords = ["cache", "madvise", "mmap", "memory", "discardable"]
 categories = ["caching", "memory-management", "os"]
+exclude = ["hooks/"]
 
 [features]
 # On OSes with multiple discardable-memory backends, both implementations are
@@ -48,3 +50,10 @@ unsafe_code = "deny"
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
+
+[package.metadata.docs.rs]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
