@@ -24,14 +24,23 @@ use std::io;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod mach;
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+))]
 pub(crate) mod madvise;
+#[cfg(windows)]
+pub(crate) mod win_offer;
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-compile_error!(
-    "mad-cache currently supports Linux and macOS; Windows backends are \
-     planned in a follow-up commit"
-);
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+)))]
+compile_error!("mad-cache supports Linux, Android, macOS, and Windows (8.1+ / 10+)");
 
 /// Error returned when a requested subslice range exceeds the length of a
 /// cached slice.
@@ -117,15 +126,26 @@ fn check_range(offset: usize, len: usize, slice_len: usize) -> Result<(), OutOfB
     }
 }
 
-/// Sentinel-verified `madvise` discardable-memory backend.
+/// Sentinel-verified discardable-memory backend.
 ///
-/// Uses `madvise(..., MADV_FREE)` on Linux / Android and
-/// `madvise(..., MADV_FREE_REUSABLE)` on macOS.
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+/// Uses `madvise(..., MADV_FREE)` on Linux / Android,
+/// `madvise(..., MADV_FREE_REUSABLE)` on macOS, and
+/// `VirtualAlloc(..., MEM_RESET)` on Windows.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+))]
 #[derive(Debug)]
 pub struct Madvise(madvise::Discardable);
 
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+))]
 impl Madvise {
     /// Forces the OS to immediately discard a single backing page for testing.
     #[cfg(test)]
@@ -140,7 +160,12 @@ impl Madvise {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+))]
 impl sealed::Storage for Madvise {
     fn mapped_len_for(len: usize) -> io::Result<usize> {
         madvise::Discardable::mapped_len_for(len)
@@ -179,7 +204,12 @@ impl sealed::Storage for Madvise {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+))]
 impl Backend for Madvise {}
 
 /// macOS Mach purgeable virtual-memory backend (`mach_vm_allocate` +
@@ -239,6 +269,63 @@ impl sealed::Storage for Mach {
 #[cfg(target_os = "macos")]
 impl Backend for Mach {}
 
+/// Windows `OfferVirtualMemory` / `ReclaimVirtualMemory` discardable-memory
+/// backend (Windows 8.1+ / Windows 10+).
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct WinOffer(win_offer::Discardable);
+
+#[cfg(windows)]
+impl WinOffer {
+    /// Returns the runtime OS page size used for this mapping.
+    #[cfg(test)]
+    pub(crate) fn page_size(&self) -> usize {
+        self.0.page_size()
+    }
+}
+
+#[cfg(windows)]
+impl sealed::Storage for WinOffer {
+    fn mapped_len_for(len: usize) -> io::Result<usize> {
+        win_offer::Discardable::mapped_len_for(len)
+    }
+
+    fn new(data: &[u8]) -> io::Result<Self> {
+        win_offer::Discardable::new(data).map(Self)
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn mapped_len(&self) -> usize {
+        self.0.mapped_len()
+    }
+
+    fn read_range(&mut self, offset: usize, dst: &mut [u8]) -> Result<bool, OutOfBounds> {
+        check_range(offset, dst.len(), self.0.len())?;
+        Ok(self.0.read_range_checked(offset, dst))
+    }
+
+    fn read_all(&mut self) -> Option<Vec<u8>> {
+        let len = self.0.len();
+        let mut out = vec![0u8; len];
+        if self.0.read_range_checked(0, &mut out) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    fn force_discard(&mut self) {
+        self.0.force_discard();
+    }
+}
+
+#[cfg(windows)]
+impl Backend for WinOffer {}
+
 /// Platform-default discardable-memory backend.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub type DefaultBackend = Madvise;
@@ -251,6 +338,16 @@ pub type DefaultBackend = Mach;
 /// Platform-default discardable-memory backend on macOS when `macos-mach` is
 /// disabled.
 #[cfg(all(target_os = "macos", not(feature = "macos-mach")))]
+pub type DefaultBackend = Madvise;
+
+/// Platform-default discardable-memory backend on Windows (selected by the
+/// `windows-offer` feature flag).
+#[cfg(all(windows, feature = "windows-offer"))]
+pub type DefaultBackend = WinOffer;
+
+/// Platform-default discardable-memory backend on Windows when `windows-offer`
+/// is disabled.
+#[cfg(all(windows, not(feature = "windows-offer")))]
 pub type DefaultBackend = Madvise;
 
 #[cfg(test)]
@@ -315,5 +412,11 @@ mod tests {
     #[test]
     fn mach_storage_contract() {
         run_storage_contract::<Mach>(Mach::page_size);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win_offer_storage_contract() {
+        run_storage_contract::<WinOffer>(WinOffer::page_size);
     }
 }

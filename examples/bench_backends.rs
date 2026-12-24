@@ -312,7 +312,7 @@ fn print_table(res: &BackendResults, cases: &[BenchCase], rounds: usize, use_med
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn print_comparison(
     base: &BackendResults,
     other: &BackendResults,
@@ -461,5 +461,55 @@ fn main() {
         print_comparison(&madv, &mach, &cases, rounds);
         print_table(&madv, &cases, rounds, true);
         print_table(&mach, &cases, rounds, true);
+    }
+
+    #[cfg(windows)]
+    {
+        let mut reset =
+            BackendResults::new("windows::mem_reset (VirtualAlloc MEM_RESET)", cases.len());
+        let mut offer = BackendResults::new("windows::offer (OfferVirtualMemory)", cases.len());
+
+        for (idx, (c, (nz, z))) in cases.iter().zip(&payloads).enumerate() {
+            // Unmeasured warmup for both backends.
+            run_one_round::<mad_cache::windows::mem_reset::Backend>(c, nz, z, None);
+            run_one_round::<mad_cache::windows::offer::Backend>(c, nz, z, None);
+
+            // Alternate execution order across rounds to cancel thermal/turbo drift.
+            for r in 0..rounds {
+                if r.is_multiple_of(2) {
+                    run_one_round::<mad_cache::windows::mem_reset::Backend>(
+                        c,
+                        nz,
+                        z,
+                        Some(&mut reset.per_case[idx]),
+                    );
+                    run_one_round::<mad_cache::windows::offer::Backend>(
+                        c,
+                        nz,
+                        z,
+                        Some(&mut offer.per_case[idx]),
+                    );
+                } else {
+                    run_one_round::<mad_cache::windows::offer::Backend>(
+                        c,
+                        nz,
+                        z,
+                        Some(&mut offer.per_case[idx]),
+                    );
+                    run_one_round::<mad_cache::windows::mem_reset::Backend>(
+                        c,
+                        nz,
+                        z,
+                        Some(&mut reset.per_case[idx]),
+                    );
+                }
+            }
+        }
+
+        print_table(&reset, &cases, rounds, false);
+        print_table(&offer, &cases, rounds, false);
+        print_comparison(&reset, &offer, &cases, rounds);
+        print_table(&reset, &cases, rounds, true);
+        print_table(&offer, &cases, rounds, true);
     }
 }

@@ -28,6 +28,7 @@ discardable-memory primitives on macOS and Windows. Priorities, in order:
 | `src/sys.rs`                         | Safe facade, sealed `Backend` trait, and wrappers |
 | `src/sys/madvise.rs`                 | Shared sentinel-verified backend (`MADV_FREE` etc.) |
 | `src/sys/mach.rs`                    | macOS Mach `mach_vm_purgable_control` backend     |
+| `src/sys/win_offer.rs`               | Windows `OfferVirtualMemory` / `ReclaimVirtualMemory` |
 | `examples/bench_backends.rs`         | Cross-backend throughput/latency benchmark        |
 | `examples/stress_256gib.rs`          | 256 GiB oversubscription stress test              |
 | `docs/ideas.md`                      | Design decisions, open questions, and ideas       |

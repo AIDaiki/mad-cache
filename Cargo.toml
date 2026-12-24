@@ -28,12 +28,14 @@ categories = ["caching", "memory-management", "os"]
 # On OSes with multiple discardable-memory backends, both implementations are
 # always compiled and exported under their OS submodules; feature flags pick
 # which implementation backs the crate-root `HashCache` / `BTreeCache` aliases.
-# By default, macOS uses the shared `madvise(MADV_FREE_REUSABLE)` backend
-# (which outperformed `macos::mach` across almost all sizes and subslice reads
-# in `docs/research/macos-backends.md`); enable `macos-mach` to make the Mach
-# purgeable backend the crate-root default on macOS.
+# By default, all platforms use the shared sentinel-verified backend
+# (`madvise(MADV_FREE)` on Linux, `madvise(MADV_FREE_REUSABLE)` on macOS,
+# `VirtualAlloc(MEM_RESET)` on Windows). Enable `macos-mach` to default to Mach
+# purgeable memory on macOS, or `windows-offer` to default to
+# `OfferVirtualMemory`/`ReclaimVirtualMemory` on Windows.
 default = []
 macos-mach = []
+windows-offer = []
 
 [dependencies]
 

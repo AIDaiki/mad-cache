@@ -1062,6 +1062,12 @@ mod tests {
         run_backend_suite::<crate::sys::Mach>();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn win_offer_backend_passes_full_cache_suite() {
+        run_backend_suite::<crate::sys::WinOffer>();
+    }
+
     #[test]
     fn resolve_range_handles_all_bounds_without_panicking() {
         assert_eq!(resolve_range(.., 0), Ok((0, 0)));

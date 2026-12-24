@@ -19,27 +19,29 @@ automatically under memory pressure.
   covered by that range. Full-slice `get` and reusable-buffer `get_into` are
   also provided.
 * **Copy, then verify (`madvise` / `MEM_RESET`).** On Linux
-  (`madvise(MADV_FREE)`), macOS (`madvise(MADV_FREE_REUSABLE)`), and (planned)
-  Windows (`VirtualAlloc(MEM_RESET)`), the shared `src/sys/madvise.rs` backend
-  copies the requested bytes first, issues an `AcqRel` fence, and then
-  volatile-reads a per-page non-zero aligned `usize` sentinel word. A `u16`
-  offset of `0xffff` marks an all-zero page, which requires no verification and
-  allocates no physical frame on insert. Page size is queried at runtime (up to
-  64 KiB, handling 4 KiB Intel and 16 KiB Apple Silicon pages).
+  (`madvise(MADV_FREE)`), macOS (`madvise(MADV_FREE_REUSABLE)`), and Windows
+  (`VirtualAlloc(MEM_RESET)`), the shared `src/sys/madvise.rs` backend copies
+  the requested bytes first, issues an `AcqRel` fence, and then volatile-reads
+  a per-page non-zero aligned `usize` sentinel word. A `u16` offset of `0xffff`
+  marks an all-zero page, which requires no verification and allocates no
+  physical frame on insert. Page size is queried at runtime (up to 64 KiB,
+  handling 4 KiB and 16 KiB pages).
 * **OS-native purgeable / offer backends.** On macOS, a Mach backend
   (`mach_vm_allocate(..., VM_FLAGS_PURGABLE)` + `mach_vm_purgable_control`) is
-  also provided alongside `madvise(MADV_FREE_REUSABLE)`, with Windows
-  `OfferVirtualMemory`/`ReclaimVirtualMemory` planned similarly. Both macOS
-  backends are always exported under `mad_cache::macos::{madvise, mach}`. By
-  default, macOS uses `macos::madvise` (which beat `macos::mach` across almost
-  all sizes and subslice reads in
-  [docs/research/macos-backends.md](docs/research/macos-backends.md)); enable
-  the `macos-mach` Cargo feature to make `macos::mach` the crate-root default.
+  provided alongside `madvise(MADV_FREE_REUSABLE)` under
+  `mad_cache::macos::{madvise, mach}`. On Windows (8.1+ / 10+), an
+  `OfferVirtualMemory` / `ReclaimVirtualMemory` backend is provided alongside
+  `VirtualAlloc(MEM_RESET)` under `mad_cache::windows::{mem_reset, offer}`. By
+  default, all platforms use the shared sentinel-verified backend (on macOS,
+  `macos::madvise` beat `macos::mach` across almost all sizes and subslice
+  reads in [docs/research/macos-backends.md](docs/research/macos-backends.md));
+  enable `--features macos-mach` or `--features windows-offer` to make the
+  OS-native backend the crate-root default on that platform.
 * **Isolated `unsafe`.** `Cargo.toml` denies `unsafe_code` and undocumented
   unsafe blocks; all `unsafe` OS calls live strictly inside `src/sys/`
-  submodules (`madvise.rs`, `mach.rs`, and future Windows modules). All
-  book-keeping, map wrappers, and eviction algorithms (`src/cache.rs`,
-  `src/evict.rs`) carry `#![forbid(unsafe_code)]`.
+  submodules (`madvise.rs`, `mach.rs`, and `win_offer.rs`). All book-keeping,
+  map wrappers, and eviction algorithms (`src/cache.rs`, `src/evict.rs`) carry
+  `#![forbid(unsafe_code)]`.
 * **Pluggable eviction policies.**
   * `Policy::NoEviction` — entries leave only via explicit removal or detected
     OS reclamation.
@@ -112,8 +114,11 @@ the full measurements. For workloads with unbounded distinct keys, prefer
   `macos::mach` (`mach_vm_purgable_control`, opt-in via `--features
   macos-mach`), tested and benchmarked on macOS
   ([docs/research/macos-backends.md](docs/research/macos-backends.md)).
-* **Windows:** planned (`windows::mem_reset` via `src/sys/madvise.rs` and
-  `windows::offer` via `OfferVirtualMemory`/`ReclaimVirtualMemory`).
+* **Windows (8.1+ / 10+):** both `windows::mem_reset` (`VirtualAlloc` +
+  `MEM_RESET`, initial default) and `windows::offer` (`OfferVirtualMemory` /
+  `ReclaimVirtualMemory`, opt-in via `--features windows-offer`) are
+  implemented with zero external dependencies; pending manual test and
+  benchmark verification on Windows.
 
 ## Building and testing
 

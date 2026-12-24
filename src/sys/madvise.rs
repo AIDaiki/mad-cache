@@ -18,7 +18,7 @@
 //! without reporting a per-page discard flag:
 //! * Linux / Android: anonymous `mmap` + `madvise(..., MADV_FREE)`
 //! * macOS: anonymous `mmap` + `madvise(..., MADV_FREE_REUSABLE)`
-//! * Windows (planned): `VirtualAlloc(..., MEM_RESET)`
+//! * Windows: `VirtualAlloc(..., MEM_RESET)`
 //!
 //! Because the kernel may reclaim a page at any instant (even mid-`memcpy`),
 //! each page stores the `u16` byte offset of one non-zero aligned `usize` word
@@ -71,6 +71,89 @@ pub(super) fn runtime_page_size() -> io::Result<usize> {
     res.map_err(|msg| io::Error::new(io::ErrorKind::Unsupported, msg))
 }
 
+#[cfg(windows)]
+mod win32 {
+    use std::ffi::c_void;
+
+    pub(super) const MEM_COMMIT: u32 = 0x0000_1000;
+    pub(super) const MEM_RESERVE: u32 = 0x0000_2000;
+    #[cfg(test)]
+    pub(super) const MEM_DECOMMIT: u32 = 0x0000_4000;
+    pub(super) const MEM_RELEASE: u32 = 0x0000_8000;
+    pub(super) const MEM_RESET: u32 = 0x0008_0000;
+    pub(super) const PAGE_READWRITE: u32 = 0x04;
+
+    /// Matches Win32 `SYSTEM_INFO` layout from `<sysinfoapi.h>` / `windows-sys`.
+    #[repr(C)]
+    pub(super) struct SystemInfo {
+        pub(super) oem_id: u32,
+        pub(super) page_size: u32,
+        pub(super) min_app_addr: *mut c_void,
+        pub(super) max_app_addr: *mut c_void,
+        pub(super) active_processor_mask: usize,
+        pub(super) number_of_processors: u32,
+        pub(super) processor_type: u32,
+        pub(super) allocation_granularity: u32,
+        pub(super) processor_level: u16,
+        pub(super) processor_revision: u16,
+    }
+
+    // SAFETY: Standard Win32 `kernel32.dll` memory and system-info functions
+    // with stable `"system"` ABI (matching `windows-sys` / `windows-link`).
+    #[allow(unsafe_code)]
+    #[cfg_attr(
+        all(windows, target_arch = "x86"),
+        link(
+            name = "kernel32.dll",
+            kind = "raw-dylib",
+            modifiers = "+verbatim",
+            import_name_type = "undecorated"
+        )
+    )]
+    #[cfg_attr(
+        all(windows, not(target_arch = "x86")),
+        link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")
+    )]
+    unsafe extern "system" {
+        pub(super) fn GetSystemInfo(lp_system_info: *mut SystemInfo);
+
+        pub(super) fn VirtualAlloc(
+            lp_address: *const c_void,
+            dw_size: usize,
+            fl_allocation_type: u32,
+            fl_protect: u32,
+        ) -> *mut c_void;
+
+        pub(super) fn VirtualFree(
+            lp_address: *mut c_void,
+            dw_size: usize,
+            dw_free_type: u32,
+        ) -> i32;
+    }
+}
+
+/// Returns the runtime OS page size on Windows, validated to be a power of two
+/// in `[size_of::<usize>(), 65536]`.
+#[cfg(windows)]
+pub(super) fn runtime_page_size() -> io::Result<usize> {
+    static PAGE_SIZE: OnceLock<Result<usize, &'static str>> = OnceLock::new();
+    let res = *PAGE_SIZE.get_or_init(|| {
+        let mut info = std::mem::MaybeUninit::<win32::SystemInfo>::zeroed();
+        // SAFETY: `info.as_mut_ptr()` points to a valid, properly aligned
+        // `SYSTEM_INFO` struct for `GetSystemInfo` to populate.
+        #[allow(unsafe_code)]
+        let ps = unsafe {
+            win32::GetSystemInfo(info.as_mut_ptr());
+            info.assume_init().page_size as usize
+        };
+        if !ps.is_power_of_two() || !(WORD_SIZE..=MAX_PAGE_SIZE).contains(&ps) {
+            return Err("OS page size is outside the supported range (word size..=64 KiB)");
+        }
+        Ok(ps)
+    });
+    res.map_err(|msg| io::Error::new(io::ErrorKind::Unsupported, msg))
+}
+
 /// Finds the byte offset of the first non-zero aligned `usize` word in a page
 /// whose initialized prefix is `chunk` (with any remaining bytes up to the
 /// page size zero-padded).
@@ -95,7 +178,7 @@ fn find_sentinel(chunk: &[u8]) -> u16 {
 
 /// Allocates `mapped_len` zero-initialized page-aligned bytes from the OS.
 #[cfg(unix)]
-fn os_alloc(mapped_len: usize) -> io::Result<NonNull<u8>> {
+pub(super) fn os_alloc(mapped_len: usize) -> io::Result<NonNull<u8>> {
     // SAFETY: `mapped_len` is non-zero and page-aligned; requesting an
     // anonymous private read/write mapping with `addr = NULL` and `fd = -1`
     // is valid on Unix.
@@ -115,6 +198,25 @@ fn os_alloc(mapped_len: usize) -> io::Result<NonNull<u8>> {
     }
     NonNull::new(raw.cast::<u8>())
         .ok_or_else(|| io::Error::other("mmap succeeded with null pointer"))
+}
+
+/// Allocates `mapped_len` zero-initialized page-aligned bytes via
+/// `VirtualAlloc(MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)`.
+#[cfg(windows)]
+pub(super) fn os_alloc(mapped_len: usize) -> io::Result<NonNull<u8>> {
+    // SAFETY: `mapped_len` is non-zero and page-aligned; passing `NULL` with
+    // `MEM_COMMIT | MEM_RESERVE` and `PAGE_READWRITE` reserves and commits
+    // fresh zero-initialized pages.
+    #[allow(unsafe_code)]
+    let raw = unsafe {
+        win32::VirtualAlloc(
+            ptr::null(),
+            mapped_len,
+            win32::MEM_COMMIT | win32::MEM_RESERVE,
+            win32::PAGE_READWRITE,
+        )
+    };
+    NonNull::new(raw.cast::<u8>()).ok_or_else(io::Error::last_os_error)
 }
 
 /// Advises Linux/Android that `ptr..ptr + mapped_len` may be lazily reclaimed.
@@ -153,15 +255,70 @@ fn os_mark_discardable(ptr: NonNull<u8>, mapped_len: usize) -> io::Result<()> {
     }
 }
 
+/// Advises Windows that `ptr..ptr + mapped_len` may be lazily discarded
+/// without writing to the paging file (`VirtualAlloc(..., MEM_RESET)`).
+#[cfg(windows)]
+fn os_mark_discardable(ptr: NonNull<u8>, mapped_len: usize) -> io::Result<()> {
+    // SAFETY: `ptr` is page-aligned and valid for `mapped_len` bytes of
+    // committed `PAGE_READWRITE` virtual memory owned by `Discardable`.
+    #[allow(unsafe_code)]
+    let raw = unsafe {
+        win32::VirtualAlloc(
+            ptr.as_ptr().cast(),
+            mapped_len,
+            win32::MEM_RESET,
+            win32::PAGE_READWRITE,
+        )
+    };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Releases `ptr..ptr + mapped_len` back to the OS.
 #[cfg(unix)]
-fn os_free(ptr: NonNull<u8>, mapped_len: usize) {
+pub(super) fn os_free(ptr: NonNull<u8>, mapped_len: usize) {
     // SAFETY: `ptr` and `mapped_len` came from a successful `os_alloc` call,
     // and `os_free` is called at most once (from `Drop`).
     #[allow(unsafe_code)]
     unsafe {
         let _ = libc::munmap(ptr.as_ptr().cast(), mapped_len);
     }
+}
+
+/// Releases the entire `VirtualAlloc` reservation starting at `ptr`.
+#[cfg(windows)]
+pub(super) fn os_free(ptr: NonNull<u8>, _mapped_len: usize) {
+    // SAFETY: `ptr` is the base pointer returned by `os_alloc`
+    // (`VirtualAlloc(MEM_COMMIT | MEM_RESERVE)`), `dwSize` must be `0` for
+    // `MEM_RELEASE`, and `os_free` is called at most once (from `Drop`).
+    #[allow(unsafe_code)]
+    unsafe {
+        let _ = win32::VirtualFree(ptr.as_ptr().cast(), 0, win32::MEM_RELEASE);
+    }
+}
+
+/// Decommits `ptr + byte_offset..ptr + byte_offset + len` on Windows for
+/// testing.
+#[cfg(all(test, windows))]
+pub(super) fn win_decommit_range(ptr: NonNull<u8>, byte_offset: usize, len: usize) {
+    // SAFETY: `ptr + byte_offset` is page-aligned and
+    // `byte_offset + len <= mapped_len` within a live `VirtualAlloc` region.
+    #[allow(unsafe_code)]
+    let ok = unsafe {
+        win32::VirtualFree(
+            ptr.as_ptr().add(byte_offset).cast(),
+            len,
+            win32::MEM_DECOMMIT,
+        )
+    };
+    assert_ne!(
+        ok,
+        0,
+        "VirtualFree(MEM_DECOMMIT) failed: {}",
+        io::Error::last_os_error()
+    );
 }
 
 /// Immediately discards `ptr + byte_offset..ptr + byte_offset + len` to zeros
@@ -213,6 +370,30 @@ fn os_force_discard_range(ptr: NonNull<u8>, byte_offset: usize, len: usize) {
         raw,
         libc::MAP_FAILED,
         "mmap(MAP_FIXED) discard simulation failed: {}",
+        io::Error::last_os_error()
+    );
+}
+
+/// Immediately replaces `ptr + byte_offset..ptr + byte_offset + len` with
+/// fresh zero-filled pages on Windows for testing (`MEM_DECOMMIT` followed by
+/// `MEM_COMMIT`).
+#[cfg(all(test, windows))]
+fn os_force_discard_range(ptr: NonNull<u8>, byte_offset: usize, len: usize) {
+    win_decommit_range(ptr, byte_offset, len);
+    // SAFETY: The subrange was just decommitted inside a still-reserved
+    // `VirtualAlloc` region; recommitting yields guaranteed zero-filled pages.
+    #[allow(unsafe_code)]
+    let raw = unsafe {
+        win32::VirtualAlloc(
+            ptr.as_ptr().add(byte_offset).cast(),
+            len,
+            win32::MEM_COMMIT,
+            win32::PAGE_READWRITE,
+        )
+    };
+    assert!(
+        !raw.is_null(),
+        "VirtualAlloc(MEM_COMMIT) recommit failed: {}",
         io::Error::last_os_error()
     );
 }
@@ -584,6 +765,10 @@ mod tests {
         }
     }
 
+    // On Windows, `os_force_discard_range` decommits and recommits pages (with
+    // an inaccessible window in between), so racing a concurrent reader thread
+    // is only valid on Unix where discard replacement is atomic.
+    #[cfg(unix)]
     #[test]
     fn concurrent_discard_never_returns_corrupted_data() {
         // Stress copy-then-verify against a racing discard from another

@@ -26,8 +26,9 @@
 //! * [`BTreeCache`], backed by [`std::collections::BTreeMap`].
 //!
 //! Specific platform backends are also exported under OS submodules (such as
-//! `linux::madvise`, and on macOS both `macos::madvise` and `macos::mach`) so
-//! callers and benchmarks can select or compare implementations directly.
+//! `linux::madvise`, `macos::{madvise, mach}`, and `windows::{mem_reset,
+//! offer}`) so callers and benchmarks can select or compare implementations
+//! directly.
 //!
 //! All `unsafe` OS calls are confined to the internal `sys` module; the cache
 //! and eviction logic are `#![forbid(unsafe_code)]`.
@@ -116,6 +117,50 @@ pub mod macos {
     }
 }
 
+/// Windows discardable-memory cache backends (Windows 8.1+ / Windows 10+).
+///
+/// Both [`windows::mem_reset`] (`VirtualAlloc(..., MEM_RESET)`) and
+/// [`windows::offer`] (`OfferVirtualMemory` / `ReclaimVirtualMemory`) are
+/// always compiled and exported on Windows. By default [`windows::mem_reset`]
+/// backs the crate-root [`crate::HashCache`] and [`crate::BTreeCache`]
+/// aliases; enabling the `windows-offer` Cargo feature selects
+/// [`windows::offer`] instead.
+#[cfg(windows)]
+pub mod windows {
+    /// Windows `VirtualAlloc(..., MEM_RESET)` sentinel-verified backend.
+    pub mod mem_reset {
+        use std::collections::hash_map::RandomState;
+
+        /// Storage backend type for Windows `VirtualAlloc(..., MEM_RESET)`.
+        pub type Backend = crate::sys::Madvise;
+
+        /// [`HashMap`](std::collections::HashMap)-backed cache using Windows
+        /// `VirtualAlloc(..., MEM_RESET)`.
+        pub type HashCache<K, S = RandomState> = crate::cache::HashCache<K, S, Backend>;
+
+        /// [`BTreeMap`](std::collections::BTreeMap)-backed cache using Windows
+        /// `VirtualAlloc(..., MEM_RESET)`.
+        pub type BTreeCache<K> = crate::cache::BTreeCache<K, Backend>;
+    }
+
+    /// Windows `OfferVirtualMemory` / `ReclaimVirtualMemory` backend.
+    pub mod offer {
+        use std::collections::hash_map::RandomState;
+
+        /// Storage backend type for Windows `OfferVirtualMemory` /
+        /// `ReclaimVirtualMemory`.
+        pub type Backend = crate::sys::WinOffer;
+
+        /// [`HashMap`](std::collections::HashMap)-backed cache using Windows
+        /// `OfferVirtualMemory` / `ReclaimVirtualMemory`.
+        pub type HashCache<K, S = RandomState> = crate::cache::HashCache<K, S, Backend>;
+
+        /// [`BTreeMap`](std::collections::BTreeMap)-backed cache using Windows
+        /// `OfferVirtualMemory` / `ReclaimVirtualMemory`.
+        pub type BTreeCache<K> = crate::cache::BTreeCache<K, Backend>;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +203,25 @@ mod tests {
             let mut pb = macos::mach::BTreeCache::new(Policy::NoEviction);
             pb.insert(1u32, b"v").unwrap();
             assert_eq!(pb.get(&1).as_deref(), Some(b"v".as_slice()));
+        }
+
+        #[cfg(windows)]
+        {
+            let mut rh = windows::mem_reset::HashCache::new(Policy::NoEviction);
+            rh.insert("k", b"v").unwrap();
+            assert_eq!(rh.get("k").as_deref(), Some(b"v".as_slice()));
+
+            let mut rb = windows::mem_reset::BTreeCache::new(Policy::NoEviction);
+            rb.insert(1u32, b"v").unwrap();
+            assert_eq!(rb.get(&1).as_deref(), Some(b"v".as_slice()));
+
+            let mut oh = windows::offer::HashCache::new(Policy::NoEviction);
+            oh.insert("k", b"v").unwrap();
+            assert_eq!(oh.get("k").as_deref(), Some(b"v".as_slice()));
+
+            let mut ob = windows::offer::BTreeCache::new(Policy::NoEviction);
+            ob.insert(1u32, b"v").unwrap();
+            assert_eq!(ob.get(&1).as_deref(), Some(b"v".as_slice()));
         }
     }
 }

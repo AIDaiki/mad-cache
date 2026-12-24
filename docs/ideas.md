@@ -123,15 +123,19 @@ planned in [plan.md](plan.md).
 
 * **Q2.** On Windows, between `windows::mem_reset` (`VirtualAlloc(MEM_RESET)`)
   and `windows::offer` (`OfferVirtualMemory`/`ReclaimVirtualMemory`), which
-  should be the default feature setting? Needs implementation and benchmarks
-  on Windows.
+  should be the default feature setting? Both backends are implemented (with
+  `windows::mem_reset` as the initial default and `--features windows-offer`
+  selecting `windows::offer`); awaiting benchmarks on Windows.
 
 ## Ideas
 
-* **OS-2. Windows discardable-memory backends.** Implement
-  `VirtualAlloc(MEM_RESET)` in `src/sys/madvise.rs` and
-  `OfferVirtualMemory`/`ReclaimVirtualMemory` in `src/sys/win_offer.rs`,
-  export both under `mad_cache::windows`, and benchmark on Windows (Q2).
+* **OS-2. Windows discardable-memory backends.** Implemented
+  `windows::mem_reset` (`VirtualAlloc(MEM_RESET)` in `src/sys/madvise.rs`) and
+  `windows::offer` (`OfferVirtualMemory`/`ReclaimVirtualMemory` in
+  `src/sys/win_offer.rs`) in "Add Windows MEM_RESET and OfferVirtualMemory
+  backends"
+  (I488ca08853dd6a8354e5bd4465cfb1f5f85884a73edc10a8c7f7947371f997f4); awaiting
+  manual test and benchmark runs on Windows to decide the final default (Q2).
 * **API-1. Optional typed-value wrappers (post-`0.1.0`).** Thin wrappers or
   adapter traits for serializing/deserializing typed values on top of the raw
   `u8` slice cache.

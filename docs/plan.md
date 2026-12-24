@@ -61,8 +61,11 @@ documented in [ideas.md](ideas.md).
   (Idb19fd0ae6825850432c50814bc5c2b2344f5a46cb64d534bb1957582cacc32d).
 - [ ] **2.2.** Windows backends: `VirtualAlloc(MEM_RESET)` (via shared
   `src/sys/madvise.rs`) and `OfferVirtualMemory` / `ReclaimVirtualMemory`
-  (`src/sys/win_offer.rs`), both exported under `mad_cache::windows` with
-  a Cargo feature picking the default (Q2, D11, OS-2).
+  (`src/sys/win_offer.rs`), both exported under `mad_cache::windows` with a
+  Cargo feature (`windows-offer`) picking the default (Q2, D11, OS-2).
+  Implemented in "Add Windows MEM_RESET and OfferVirtualMemory backends"
+  (I488ca08853dd6a8354e5bd4465cfb1f5f85884a73edc10a8c7f7947371f997f4); awaiting
+  manual testing and benchmarking on Windows to close Q2.
 
 ## Revisions
 
