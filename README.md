@@ -32,9 +32,10 @@ automatically under memory pressure.
   `mad_cache::macos::{madvise, mach}`. On Windows (8.1+ / 10+), an
   `OfferVirtualMemory` / `ReclaimVirtualMemory` backend is provided alongside
   `VirtualAlloc(MEM_RESET)` under `mad_cache::windows::{mem_reset, offer}`. By
-  default, all platforms use the shared sentinel-verified backend (on macOS,
-  `macos::madvise` beat `macos::mach` across almost all sizes and subslice
-  reads in [docs/research/macos-backends.md](docs/research/macos-backends.md));
+  default, all platforms use the shared sentinel-verified backend, which
+  outperformed both OS-native alternatives in 50-round benchmarks
+  ([docs/research/macos-backends.md](docs/research/macos-backends.md),
+  [docs/research/windows-backends.md](docs/research/windows-backends.md));
   enable `--features macos-mach` or `--features windows-offer` to make the
   OS-native backend the crate-root default on that platform.
 * **Isolated `unsafe`.** `Cargo.toml` denies `unsafe_code` and undocumented
@@ -115,10 +116,10 @@ the full measurements. For workloads with unbounded distinct keys, prefer
   macos-mach`), tested and benchmarked on macOS
   ([docs/research/macos-backends.md](docs/research/macos-backends.md)).
 * **Windows (8.1+ / 10+):** both `windows::mem_reset` (`VirtualAlloc` +
-  `MEM_RESET`, initial default) and `windows::offer` (`OfferVirtualMemory` /
-  `ReclaimVirtualMemory`, opt-in via `--features windows-offer`) are
-  implemented with zero external dependencies; pending manual test and
-  benchmark verification on Windows.
+  `MEM_RESET`, default) and `windows::offer` (`OfferVirtualMemory` /
+  `ReclaimVirtualMemory`, opt-in via `--features windows-offer`), zero external
+  dependencies, tested and benchmarked on Windows
+  ([docs/research/windows-backends.md](docs/research/windows-backends.md)).
 
 ## Building and testing
 
@@ -137,6 +138,8 @@ cargo test
   analysis.
 * [docs/research/macos-backends.md](docs/research/macos-backends.md): macOS
   50-round `madvise` vs Mach benchmark results.
+* [docs/research/windows-backends.md](docs/research/windows-backends.md):
+  Windows 50-round `MEM_RESET` vs `OfferVirtualMemory` benchmark results.
 * [docs/research/overcommit-256gib.md](docs/research/overcommit-256gib.md):
   256 GiB oversubscription stress test and kernel measurements.
 

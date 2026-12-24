@@ -118,24 +118,28 @@ planned in [plan.md](plan.md).
   (`1.04×`, `20.83` vs `20.03 GiB/s`). Defaulting to `macos::madvise` gives
   both higher performance on typical subslice/mixed workloads and a single
   shared sentinel engine across Linux and macOS.
+* **D13.** On Windows, keep `windows::mem_reset` (`VirtualAlloc(MEM_RESET)`,
+  `default = []` in `Cargo.toml`) as the default backend and keep
+  `windows::offer` (`OfferVirtualMemory` / `ReclaimVirtualMemory`) exported
+  under `mad_cache::windows::offer` and selectable via `--features
+  windows-offer` (resolves Q2;
+  [research/windows-backends.md](research/windows-backends.md)). Measured over
+  50 interleaved rounds on Windows: `windows::mem_reset` beat `windows::offer`
+  across every metric and every size — `25.6×–78×` faster on subslice reads
+  (`0.01×–0.04×`), `4.0×–58×` faster on full reads (`0.02×–0.25×`, including
+  `9.14` vs `2.26 GiB/s` at 16 MiB), `1.4×–2.3×` faster on non-zero inserts
+  (`0.43×–0.71×`), and `4.0×–8.4×` faster on all-zero inserts (`0.12×–0.25×`).
+  Because `OfferVirtualMemory` removes pages from the working set and marks
+  PTEs inaccessible, every read incurs reclaim, per-page soft faults, and
+  re-offer TLB teardown. All three platforms now default to the shared
+  `src/sys/madvise.rs` sentinel-verified engine.
 
 ## Open questions
 
-* **Q2.** On Windows, between `windows::mem_reset` (`VirtualAlloc(MEM_RESET)`)
-  and `windows::offer` (`OfferVirtualMemory`/`ReclaimVirtualMemory`), which
-  should be the default feature setting? Both backends are implemented (with
-  `windows::mem_reset` as the initial default and `--features windows-offer`
-  selecting `windows::offer`); awaiting benchmarks on Windows.
+(None currently.)
 
 ## Ideas
 
-* **OS-2. Windows discardable-memory backends.** Implemented
-  `windows::mem_reset` (`VirtualAlloc(MEM_RESET)` in `src/sys/madvise.rs`) and
-  `windows::offer` (`OfferVirtualMemory`/`ReclaimVirtualMemory` in
-  `src/sys/win_offer.rs`) in "Add Windows MEM_RESET and OfferVirtualMemory
-  backends"
-  (I488ca08853dd6a8354e5bd4465cfb1f5f85884a73edc10a8c7f7947371f997f4); awaiting
-  manual test and benchmark runs on Windows to decide the final default (Q2).
 * **API-1. Optional typed-value wrappers (post-`0.1.0`).** Thin wrappers or
   adapter traits for serializing/deserializing typed values on top of the raw
   `u8` slice cache.
@@ -154,3 +158,12 @@ planned in [plan.md](plan.md).
   defaulted to `macos::madvise` after 50-round benchmarks in "Default macOS to
   madvise backend and record 50-round benchmarks"
   (Idb19fd0ae6825850432c50814bc5c2b2344f5a46cb64d534bb1957582cacc32d) (D12).
+* **OS-2. Windows discardable-memory backends.** Implemented
+  `windows::mem_reset` (`VirtualAlloc(MEM_RESET)` in `src/sys/madvise.rs`) and
+  `windows::offer` (`OfferVirtualMemory` / `ReclaimVirtualMemory` in
+  `src/sys/win_offer.rs`) with zero external Windows dependencies in "Add
+  Windows MEM_RESET and OfferVirtualMemory backends"
+  (I488ca08853dd6a8354e5bd4465cfb1f5f85884a73edc10a8c7f7947371f997f4), and
+  confirmed `windows::mem_reset` as default after 50-round benchmarks in
+  "Record Windows 50-round benchmarks and confirm mem_reset default"
+  (Idd2889dc00cdf2922ee632da60fc0ea23df58a290921a2c2145a93682faf91a3) (D13).
