@@ -133,6 +133,19 @@ planned in [plan.md](plan.md).
   PTEs inaccessible, every read incurs reclaim, per-page soft faults, and
   re-offer TLB teardown. All three platforms now default to the shared
   `src/sys/madvise.rs` sentinel-verified engine.
+* **D14.** Vectorize per-page sentinel scanning in `src/sys/madvise.rs`
+  without adding external SIMD crate dependencies (such as `fearless_simd`):
+  the naive early-exit word loop was not auto-vectorized by LLVM (`9.7 GiB/s`
+  scalar on x86-64). Keeping an O(1) first-word check for dense non-zero pages
+  and scanning 128-byte blocks via a branch-free four-stripe `[u8; 32]` OR
+  fold (`std::array::from_fn` + `.fold`) lets LLVM emit spill-free SSE2
+  (`35–49 GiB/s`), NEON on AArch64, and — via a single runtime-dispatched
+  `#[target_feature(enable = "avx2")]` entry point on x86/x86-64 — an
+  8-instruction AVX2 `vmovdqu` + 3×`vpor` + `vptest` loop (`43–87 GiB/s` in
+  L2/L3, saturating DRAM at `~30 GiB/s`). End-to-end Linux `bench_backends`
+  all-zero inserts jumped from `9.23` to `52.49 GiB/s` at 1 MiB (`5.7×`) and
+  from `9.47` to `26.46 GiB/s` at 16 MiB (`2.8×`) with zero extra crate
+  dependencies.
 
 ## Open questions
 

@@ -154,26 +154,102 @@ pub(super) fn runtime_page_size() -> io::Result<usize> {
     res.map_err(|msg| io::Error::new(io::ErrorKind::Unsupported, msg))
 }
 
+/// Scalar word/tail scan used once a 128-byte block is known to be non-zero,
+/// or for the trailing `< 128`-byte remainder of a partial page.
+#[inline(always)]
+fn find_sentinel_tail(tail: &[u8], base: usize) -> u16 {
+    let (words, rem) = tail.as_chunks::<WORD_SIZE>();
+    for (word_idx, &word_bytes) in words.iter().enumerate() {
+        if usize::from_ne_bytes(word_bytes) != 0 {
+            return (base + word_idx * WORD_SIZE) as u16;
+        }
+    }
+    if rem.iter().any(|&b| b != 0) {
+        // The non-zero trailing byte lies inside the aligned `usize` word
+        // starting at `base + words.len() * WORD_SIZE`, whose remaining bytes
+        // in the page are zero-padded.
+        return (base + words.len() * WORD_SIZE) as u16;
+    }
+    ZERO_PAGE_SENTINEL
+}
+
 /// Finds the byte offset of the first non-zero aligned `usize` word in a page
 /// whose initialized prefix is `chunk` (with any remaining bytes up to the
 /// page size zero-padded).
 ///
 /// Returns [`ZERO_PAGE_SENTINEL`] (`0xffff`) if every byte in `chunk` is zero.
-fn find_sentinel(chunk: &[u8]) -> u16 {
+///
+/// Structured for LLVM auto-vectorization: after an O(1) first-word check for
+/// dense non-zero pages, scans 128-byte blocks by OR-folding four 32-byte
+/// stripes into `[u8; 32]`. Keeping the vector reduction branch-free lets LLVM
+/// emit SSE2 `por` + `pmovmskb` on baseline x86-64, 8-instruction AVX2 `vpor`
+/// + `vptest` under `avx2`, and NEON on AArch64 with zero external crates.
+#[inline(always)]
+fn find_sentinel_inner(chunk: &[u8]) -> u16 {
     debug_assert!(chunk.len() <= MAX_PAGE_SIZE);
-    let (words, rem) = chunk.as_chunks::<WORD_SIZE>();
-    for (word_idx, &word_bytes) in words.iter().enumerate() {
-        if usize::from_ne_bytes(word_bytes) != 0 {
-            return (word_idx * WORD_SIZE) as u16;
+
+    // Fast path: typical non-zero pages fail on the very first word.
+    if let Some((first, _)) = chunk.split_first_chunk::<WORD_SIZE>()
+        && usize::from_ne_bytes(*first) != 0
+    {
+        return 0;
+    }
+
+    const BLOCK: usize = 128;
+    let (blocks, tail) = chunk.as_chunks::<BLOCK>();
+    for (block_idx, block) in blocks.iter().enumerate() {
+        let acc: [u8; 32] =
+            std::array::from_fn(|i| block[i] | block[i + 32] | block[i + 64] | block[i + 96]);
+        if acc.into_iter().fold(0u8, |a, b| a | b) != 0 {
+            return find_sentinel_tail(block, block_idx * BLOCK);
         }
     }
-    if rem.iter().any(|&b| b != 0) {
-        // The non-zero trailing byte lies inside the aligned `usize` word
-        // starting at `words.len() * WORD_SIZE`, whose remaining bytes in the
-        // page are zero-padded.
-        return (words.len() * WORD_SIZE) as u16;
+    find_sentinel_tail(tail, blocks.len() * BLOCK)
+}
+
+#[cfg(test)]
+fn find_sentinel(chunk: &[u8]) -> u16 {
+    find_sentinel_inner(chunk)
+}
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(target_feature = "avx2")
+))]
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+fn fill_sentinels_avx2(data: &[u8], page_size: usize, out: &mut [u16]) {
+    for (slot, chunk) in out.iter_mut().zip(data.chunks(page_size)) {
+        *slot = find_sentinel_inner(chunk);
     }
-    ZERO_PAGE_SENTINEL
+}
+
+#[inline(never)]
+fn fill_sentinels_portable(data: &[u8], page_size: usize, out: &mut [u16]) {
+    for (slot, chunk) in out.iter_mut().zip(data.chunks(page_size)) {
+        *slot = find_sentinel_inner(chunk);
+    }
+}
+
+/// Computes per-page sentinels for `data` into `out` (one entry per page),
+/// dispatching to AVX2 at runtime on x86/x86-64 when not already enabled at
+/// compile time.
+fn fill_sentinels(data: &[u8], page_size: usize, out: &mut [u16]) {
+    debug_assert_eq!(out.len(), data.len().div_ceil(page_size));
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(target_feature = "avx2")
+    ))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: `is_x86_feature_detected!("avx2")` verified AVX2 support on
+        // the running CPU.
+        #[allow(unsafe_code)]
+        unsafe {
+            fill_sentinels_avx2(data, page_size, out);
+        }
+        return;
+    }
+    fill_sentinels_portable(data, page_size, out);
 }
 
 /// Allocates `mapped_len` zero-initialized page-aligned bytes from the OS.
@@ -483,9 +559,8 @@ impl Discardable {
                 "failed to allocate page sentinel table",
             )
         })?;
-        for chunk in data.chunks(page_size) {
-            sentinels.push(find_sentinel(chunk));
-        }
+        sentinels.resize(num_pages, ZERO_PAGE_SENTINEL);
+        fill_sentinels(data, page_size, &mut sentinels);
 
         let ptr = os_alloc(mapped_len)?;
 
@@ -650,8 +725,9 @@ mod tests {
 
     #[test]
     fn find_sentinel_partial_pages_and_unaligned_tail() {
-        for len in 1..=WORD_SIZE * 2 + 3 {
+        for len in 1..=260 {
             let mut buf = vec![0u8; len];
+            assert_eq!(find_sentinel(&buf), ZERO_PAGE_SENTINEL);
             buf[len - 1] = 1;
             let off = find_sentinel(&buf);
             assert_ne!(off, ZERO_PAGE_SENTINEL);
@@ -659,6 +735,45 @@ mod tests {
             assert_eq!(usize::from(off), expected);
             assert_eq!(usize::from(off) % WORD_SIZE, 0);
         }
+    }
+
+    #[test]
+    fn fill_sentinels_matches_reference_across_block_boundaries() {
+        // Check every single byte position across the first two 128-byte
+        // SIMD blocks plus page-end offsets for both portable and dispatched
+        // paths.
+        let page_size = 4096usize;
+        let mut positions: Vec<usize> = (0..=260).collect();
+        positions.extend([511, 512, 1023, 1024, 2048, 3967, 3968, 4094, 4095]);
+
+        let mut data = vec![0u8; page_size * (positions.len() + 2) + 131];
+        let mut expected = Vec::with_capacity(positions.len() + 3);
+
+        // Page 0: all zeros.
+        expected.push(ZERO_PAGE_SENTINEL);
+
+        // Pages 1..=positions.len(): single non-zero byte at each offset.
+        for (i, &pos) in positions.iter().enumerate() {
+            data[(i + 1) * page_size + pos] = 0x01;
+            expected.push(((pos / WORD_SIZE) * WORD_SIZE) as u16);
+        }
+
+        // Next full page: all zeros again.
+        expected.push(ZERO_PAGE_SENTINEL);
+
+        // Final partial page (131 bytes = 1 SIMD block + 3 trailing bytes):
+        // set the very last byte.
+        let last_start = (positions.len() + 2) * page_size;
+        data[last_start + 130] = 0x80;
+        expected.push(((130 / WORD_SIZE) * WORD_SIZE) as u16);
+
+        let mut dispatched = vec![0u16; expected.len()];
+        fill_sentinels(&data, page_size, &mut dispatched);
+        assert_eq!(dispatched, expected);
+
+        let mut portable = vec![0u16; expected.len()];
+        fill_sentinels_portable(&data, page_size, &mut portable);
+        assert_eq!(portable, expected);
     }
 
     #[test]
