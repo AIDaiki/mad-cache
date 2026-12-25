@@ -39,6 +39,7 @@ discardable-memory primitives on macOS and Windows. Priorities, in order:
 | `docs/research/overcommit-256gib.md` | 256 GiB oversubscription test results (D10)       |
 | `hooks/commit-msg`                   | Commit hook adding Change-Id lines for Gerrit     |
 | `README.md`                          | User documentation                                |
+| `CHANGELOG.md`                       | User-visible changes by release                   |
 | `AGENTS.md`                          | This file                                         |
 | `LICENSE`                            | Apache License 2.0                                |
 
@@ -55,13 +56,21 @@ Keep this table up to date when adding files or modules.
   with `#![forbid(unsafe_code)]`.
 * Every `unsafe` block carries a `// SAFETY:` comment explaining every
   invariant it relies on.
-* Never expose a `&[u8]` reference pointing into `MADV_FREE` memory, because
-  the kernel may replace reclaimed pages asynchronously.
+* Never expose a Rust slice into discardable memory: the kernel may replace
+  reclaimed pages asynchronously. `insert_with` and `try_insert_with` may
+  lend `&mut [u8]` only during initialization, before the mapping becomes
+  discardable. The mapping must already have an owner that frees it on error
+  or unwinding.
 
 ## Toolchain and dependencies
 
-* Rust edition 2024 and the latest stable toolchain. `rust-version` in
-  `Cargo.toml` is bumped freely: supporting old compilers is a non-goal.
+* Use Rust edition 2024 and the latest stable toolchain for development.
+* Set `rust-version` in `Cargo.toml` to the oldest Rust release on which the
+  current crate has passed `cargo test`. Verify a new minimum on that
+  toolchain before declaring it. A new stable release alone is not a reason
+  to raise the minimum.
+* Use newer stable features when they help. Don't rewrite code just to lower
+  the MSRV or aim to support compilers more than a year old.
 * Use the latest versions of dependencies, and keep the list of dependencies
   as short as possible (target-gated OS bindings only where needed).
 

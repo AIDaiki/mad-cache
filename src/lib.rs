@@ -18,7 +18,10 @@
 //! Cached byte slices live in discardable virtual memory that the kernel may
 //! reclaim under memory pressure, while book-keeping structures live in normal
 //! memory. Reads copy the requested subslice and verify that the backing pages
-//! were not reclaimed.
+//! were not reclaimed. Use `insert` to copy an existing slice, or
+//! [`HashCache::insert_with`] and [`BTreeCache::insert_with`] to write
+//! directly into the mapping before it becomes reclaimable. Their
+//! `try_insert_with` variants accept fallible initializers.
 //!
 //! Two cache containers are provided at the crate root using the platform
 //! default backend:

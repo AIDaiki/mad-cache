@@ -14,6 +14,10 @@ automatically under memory pressure.
   supporting borrowed lookups (`Borrow<Q>`). Values are `u8` slices (0-byte and
   1-byte slices work cleanly without panicking; deciding whether a slice
   warrants `mmap`/`madvise` belongs to the caller).
+* **In-place insertion.** `insert_with` lets you construct a value directly in
+  its final mapping. `try_insert_with` also lets the callback return an I/O
+  error, for example when reading from a file. Neither requires an extra
+  buffer or a copy of the completed value.
 * **Subslice reads.** `get_range_into` and `get_range` copy any subslice into a
   caller buffer or `Vec<u8>`, touching and verifying only the backing pages
   covered by that range. Full-slice `get` and reusable-buffer `get_into` are
@@ -24,8 +28,8 @@ automatically under memory pressure.
   the requested bytes first, issues an `AcqRel` fence, and then volatile-reads
   a per-page non-zero aligned `usize` sentinel word. A `u16` offset of `0xffff`
   marks an all-zero page, which requires no verification and allocates no
-  physical frame on insert. Page size is queried at runtime (up to 64 KiB,
-  handling 4 KiB and 16 KiB pages).
+  physical frame when copying a slice with `insert`. Page size is queried
+  at runtime (up to 64 KiB, including 4 KiB and 16 KiB pages).
 * **OS-native purgeable / offer backends.** On macOS, a Mach backend
   (`mach_vm_allocate(..., VM_FLAGS_PURGABLE)` + `mach_vm_purgable_control`) is
   provided alongside `madvise(MADV_FREE_REUSABLE)` under
@@ -71,6 +75,38 @@ ordered.insert(1u64, b"hello").unwrap();
 assert_eq!(ordered.get(&1).as_deref(), Some(b"hello".as_slice()));
 ```
 
+### Writing directly into the cache
+
+```rust
+use mad_cache::{HashCache, Policy};
+use std::io::Read;
+
+let mut cache = HashCache::new(Policy::NoEviction);
+cache
+    .insert_with("block", 4096, |dst| {
+        for (i, byte) in dst.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+    })
+    .unwrap();
+
+let mut input = b"hello".as_slice();
+cache
+    .try_insert_with("message", 5, |dst| input.read_exact(dst))
+    .unwrap();
+```
+
+Both caches pass the callback exactly the requested number of zeroed bytes,
+including an empty slice for length zero. The memory is ordinary writable
+memory for the duration of the call. After the callback returns, the cache
+records any required page sentinels and makes the mapping reclaimable.
+
+As with `insert`, the cache removes any old value for the key first. If the
+new value exceeds policy limits, the cache returns `Ok(false)` without
+calling the initializer or evicting other keys. Otherwise, any necessary
+victims are evicted before allocation. An initializer error releases the
+mapping without installing partial data or restoring removed entries.
+
 ## Oversubscribing RAM (256 GiB stress test)
 
 Inserting more data than physical RAM and swap combined **works safely on
@@ -107,9 +143,9 @@ the full measurements. For workloads with unbounded distinct keys, prefer
 `Policy::Sieve(Limits::both(...))` or `Policy::Lru(Limits::both(...))` — or
 `Limits::entries(...)` when leaving physical RAM management to the OS.
 
-## Status
+## Supported platforms
 
-`0.1.0` implements:
+`mad-cache` supports the following backends:
 * **Linux / Android:** `linux::madvise` (`MADV_FREE`), tested directly.
 * **macOS:** both `macos::madvise` (`MADV_FREE_REUSABLE`, default) and
   `macos::mach` (`mach_vm_purgable_control`, opt-in via `--features
@@ -123,7 +159,9 @@ the full measurements. For workloads with unbounded distinct keys, prefer
 
 ## Building and testing
 
-`mad-cache` uses Rust edition 2024 and the latest stable toolchain:
+`mad-cache` uses Rust edition 2024. The `rust-version` field in
+[Cargo.toml](Cargo.toml) gives the oldest Rust release tested successfully
+with this version of the crate. For development, use the latest stable Rust:
 
 ```sh
 cargo test
@@ -131,6 +169,7 @@ cargo test
 
 ## Documentation
 
+* [CHANGELOG.md](CHANGELOG.md): release notes.
 * [AGENTS.md](AGENTS.md): guide for contributors, both humans and AI agents.
 * [docs/ideas.md](docs/ideas.md): design decisions, open questions, and ideas.
 * [docs/plan.md](docs/plan.md): ordered development plan.

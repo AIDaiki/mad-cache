@@ -18,8 +18,8 @@
 //! Unlike the sentinel-verified [`super::madvise`] backend, Mach tracks
 //! purgeability directly at the VM-object level:
 //! * On insert, a purgeable VM object is allocated (starting non-volatile),
-//!   populated with a single `memcpy`, and marked `VM_PURGABLE_VOLATILE` with
-//!   no per-page sentinel scan and no sentinel metadata table.
+//!   populated by a copy or an initializer, and marked `VM_PURGABLE_VOLATILE`
+//!   with no per-page sentinel scan or sentinel metadata table.
 //! * On read, the object is atomically switched back to
 //!   `VM_PURGABLE_NONVOLATILE`. If XNU reports the prior state was
 //!   `VM_PURGABLE_EMPTY`, the read reports a miss immediately without copying.
@@ -164,8 +164,20 @@ impl Discardable {
     /// Allocates a Mach purgeable VM object holding `data` and marks it
     /// `VM_PURGABLE_VOLATILE`.
     pub(crate) fn new(data: &[u8]) -> io::Result<Self> {
-        let mapped_len = Self::mapped_len_for(data.len())?;
+        Self::new_with(data.len(), |dst| {
+            dst.copy_from_slice(data);
+            Ok(())
+        })
+    }
+
+    /// Initializes a fresh Mach object before making it volatile.
+    pub(crate) fn new_with(
+        len: usize,
+        init: impl FnOnce(&mut [u8]) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let mapped_len = Self::mapped_len_for(len)?;
         if mapped_len == 0 {
+            init(&mut [])?;
             return Ok(Self {
                 ptr: NonNull::dangling(),
                 len: 0,
@@ -207,24 +219,21 @@ impl Discardable {
             ));
         };
 
-        // Construct `Self` immediately so `Drop` calls `mach_vm_deallocate` if
-        // `mach_vm_purgable_control` fails.
+        // Own the mapping before calling user code so errors and unwinding
+        // both run `Drop`.
         let buf = Self {
             ptr,
-            len: data.len(),
+            len,
             mapped_len,
             purged: false,
         };
 
-        // Newly allocated purgeable objects start `VM_PURGABLE_NONVOLATILE`,
-        // so copying `data` cannot race with kernel purging.
-        //
-        // SAFETY: `data.len() <= mapped_len`, the allocation is writable and
-        // disjoint from `data`, and `buf.ptr` is valid for `mapped_len` bytes.
+        // SAFETY: `buf` exclusively owns a fresh, zero-filled, non-volatile
+        // Mach allocation. `len <= mapped_len <= isize::MAX`. The mutable
+        // borrow ends before the object is made volatile below.
         #[allow(unsafe_code)]
-        unsafe {
-            ptr::copy_nonoverlapping(data.as_ptr(), buf.ptr.as_ptr(), data.len());
-        }
+        let dst = unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), len) };
+        init(dst)?;
 
         let mut state = VOLATILE_STATE;
         // SAFETY: `address` is the base of the live purgeable VM object owned
@@ -334,7 +343,7 @@ impl Drop for Discardable {
             let task = current_task();
             let address = self.ptr.as_ptr() as usize as MachVmAddress;
             // SAFETY: `address` and `self.mapped_len` came from a successful
-            // `mach_vm_allocate` in `Discardable::new`, and `Drop` executes at
+            // `mach_vm_allocate` in `Discardable::new_with`, and `Drop` runs at
             // most once.
             #[allow(unsafe_code)]
             unsafe {

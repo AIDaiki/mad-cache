@@ -85,6 +85,11 @@ pub(crate) mod sealed {
         /// reclaimable by the OS.
         fn new(data: &[u8]) -> io::Result<Self>;
 
+        /// Initializes exactly `len` zeroed bytes in the final mapping before
+        /// allowing reclamation. No borrow of the mapping can escape `init`.
+        fn new_with(len: usize, init: impl FnOnce(&mut [u8]) -> io::Result<()>)
+        -> io::Result<Self>;
+
         /// Returns the logical byte length of the cached slice.
         fn len(&self) -> usize;
 
@@ -175,6 +180,10 @@ impl sealed::Storage for Madvise {
         madvise::Discardable::new(data).map(Self)
     }
 
+    fn new_with(len: usize, init: impl FnOnce(&mut [u8]) -> io::Result<()>) -> io::Result<Self> {
+        madvise::Discardable::new_with(len, init).map(Self)
+    }
+
     fn len(&self) -> usize {
         self.0.len()
     }
@@ -237,6 +246,10 @@ impl sealed::Storage for Mach {
         mach::Discardable::new(data).map(Self)
     }
 
+    fn new_with(len: usize, init: impl FnOnce(&mut [u8]) -> io::Result<()>) -> io::Result<Self> {
+        mach::Discardable::new_with(len, init).map(Self)
+    }
+
     fn len(&self) -> usize {
         self.0.len()
     }
@@ -292,6 +305,10 @@ impl sealed::Storage for WinOffer {
 
     fn new(data: &[u8]) -> io::Result<Self> {
         win_offer::Discardable::new(data).map(Self)
+    }
+
+    fn new_with(len: usize, init: impl FnOnce(&mut [u8]) -> io::Result<()>) -> io::Result<Self> {
+        win_offer::Discardable::new_with(len, init).map(Self)
     }
 
     fn len(&self) -> usize {

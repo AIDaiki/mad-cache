@@ -16,7 +16,7 @@
 name = "mad-cache"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.88"
 authors = ["Igor Pavlychev <zdemia@mail.ru>"]
 description = "OS-reclaimable byte-slice cache using madvise(MADV_FREE) and OS equivalents"
 license = "Apache-2.0"
