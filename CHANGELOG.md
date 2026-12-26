@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
 * `HashCache` and `BTreeCache` now support `insert_with` and
   `try_insert_with` on every backend. Both let a callback write directly into

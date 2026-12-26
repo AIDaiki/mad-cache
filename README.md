@@ -112,12 +112,12 @@ mapping without installing partial data or restoring removed entries.
 
 ### Typed values and slice-tailed structs
 
-Enable `typed` for typed caches. Add `zerocopy` with
+Starting with 0.1.1, enable `typed` for typed caches. Add `zerocopy` with
 `derive` if you define custom types such as `Frame` below.
 
 ```toml
 [dependencies]
-mad-cache = { path = "../mad-cache", features = ["typed"] }
+mad-cache = { version = "0.1.1", features = ["typed"] }
 zerocopy = { version = "0.8.66", features = ["derive"] }
 ```
 
@@ -200,7 +200,7 @@ the full measurements. For workloads with unbounded distinct keys, prefer
 
 ## Supported platforms
 
-`mad-cache` supports the following backends:
+`mad-cache` 0.1.1 supports the following backends:
 * **Linux / Android:** `linux::madvise` (`MADV_FREE`), tested directly.
 * **macOS:** both `macos::madvise` (`MADV_FREE_REUSABLE`, default) and
   `macos::mach` (`mach_vm_purgable_control`, opt-in via `--features
@@ -224,7 +224,7 @@ cargo test
 
 ## Documentation
 
-* [CHANGELOG.md](CHANGELOG.md): release notes.
+* [CHANGELOG.md](CHANGELOG.md): release notes, including what's new in 0.1.1.
 * [AGENTS.md](AGENTS.md): guide for contributors, both humans and AI agents.
 * [docs/ideas.md](docs/ideas.md): design decisions, open questions, and ideas.
 * [docs/plan.md](docs/plan.md): ordered development plan.

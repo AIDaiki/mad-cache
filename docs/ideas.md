@@ -180,7 +180,7 @@ planned in [plan.md](plan.md).
 
 ## Implemented
 
-* **API-1. Optional typed-value wrappers.** `typed::HashCache` and
+* **API-1. Optional typed-value wrappers (0.1.1).** `typed::HashCache` and
   `typed::BTreeCache` support sized values, slices, and slice DSTs (D16).
 * **OS-1. macOS discardable-memory backends.** Implemented `macos::madvise`
   (`MADV_FREE_REUSABLE`) and `macos::mach` (`mach_vm_purgable_control`) in
