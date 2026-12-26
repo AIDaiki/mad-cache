@@ -61,7 +61,7 @@ impl Stats {
 
 /// Resolves a Rust range against `slice_len` into `(offset, len)` using
 /// checked arithmetic, never panicking on overflow or inverted bounds.
-fn resolve_range<R: RangeBounds<usize>>(
+pub(crate) fn resolve_range<R: RangeBounds<usize>>(
     range: R,
     slice_len: usize,
 ) -> Result<(usize, usize), OutOfBounds> {
@@ -521,7 +521,7 @@ where
     }
 
     #[cfg(test)]
-    fn force_discard<Q>(&mut self, key: &Q) -> bool
+    pub(crate) fn force_discard<Q>(&mut self, key: &Q) -> bool
     where
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
@@ -942,7 +942,7 @@ impl<K: Ord, B: Backend> BTreeCache<K, B> {
 
 #[cfg(test)]
 impl<K: Ord> BTreeCache<K, crate::sys::Madvise> {
-    fn force_discard_page<Q>(&mut self, key: &Q, page_index: usize) -> bool
+    pub(crate) fn force_discard_page<Q>(&mut self, key: &Q, page_index: usize) -> bool
     where
         K: Borrow<Q>,
         Q: Ord + ?Sized,

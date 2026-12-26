@@ -51,8 +51,15 @@ const ZERO_PAGE_SENTINEL: u16 = u16::MAX;
 /// Size of a machine word used for sentinel scanning and verification.
 const WORD_SIZE: usize = size_of::<usize>();
 
-/// Returns the runtime OS page size, validated to be a power of two in
-/// `[size_of::<usize>(), 65536]`.
+fn validate_page_size(ps: usize) -> Result<usize, &'static str> {
+    if ps.is_power_of_two() && (super::MIN_PAGE_SIZE..=MAX_PAGE_SIZE).contains(&ps) {
+        Ok(ps)
+    } else {
+        Err("OS page size must be a power of two from 4 to 64 KiB")
+    }
+}
+
+/// Returns the validated runtime OS page size.
 #[cfg(unix)]
 pub(super) fn runtime_page_size() -> io::Result<usize> {
     static PAGE_SIZE: OnceLock<Result<usize, &'static str>> = OnceLock::new();
@@ -63,10 +70,7 @@ pub(super) fn runtime_page_size() -> io::Result<usize> {
         let Ok(ps) = usize::try_from(raw) else {
             return Err("sysconf(_SC_PAGESIZE) returned an invalid page size");
         };
-        if !ps.is_power_of_two() || !(WORD_SIZE..=MAX_PAGE_SIZE).contains(&ps) {
-            return Err("OS page size is outside the supported range (word size..=64 KiB)");
-        }
-        Ok(ps)
+        validate_page_size(ps)
     });
     res.map_err(|msg| io::Error::new(io::ErrorKind::Unsupported, msg))
 }
@@ -132,8 +136,7 @@ mod win32 {
     }
 }
 
-/// Returns the runtime OS page size on Windows, validated to be a power of two
-/// in `[size_of::<usize>(), 65536]`.
+/// Returns the validated runtime OS page size on Windows.
 #[cfg(windows)]
 pub(super) fn runtime_page_size() -> io::Result<usize> {
     static PAGE_SIZE: OnceLock<Result<usize, &'static str>> = OnceLock::new();
@@ -146,10 +149,7 @@ pub(super) fn runtime_page_size() -> io::Result<usize> {
             win32::GetSystemInfo(info.as_mut_ptr());
             info.assume_init().page_size as usize
         };
-        if !ps.is_power_of_two() || !(WORD_SIZE..=MAX_PAGE_SIZE).contains(&ps) {
-            return Err("OS page size is outside the supported range (word size..=64 KiB)");
-        }
-        Ok(ps)
+        validate_page_size(ps)
     });
     res.map_err(|msg| io::Error::new(io::ErrorKind::Unsupported, msg))
 }
@@ -715,6 +715,16 @@ impl Drop for Discardable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_sizes_guarantee_typed_alignment_and_fit_sentinel_offsets() {
+        for ps in [0, 2048, 4095, 6144, 65537, 131072] {
+            assert!(validate_page_size(ps).is_err());
+        }
+        for ps in [4096, 8192, 16384, 32768, 65536] {
+            assert_eq!(validate_page_size(ps), Ok(ps));
+        }
+    }
 
     #[test]
     fn find_sentinel_all_zero_pages_up_to_64k() {

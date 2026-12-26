@@ -28,6 +28,9 @@
 //! * [`HashCache`], backed by [`std::collections::HashMap`];
 //! * [`BTreeCache`], backed by [`std::collections::BTreeMap`].
 //!
+//! The optional `typed` feature adds `typed::HashCache` and
+//! `typed::BTreeCache` for fixed-size values, slices, and slice-tailed structs.
+//!
 //! Specific platform backends are also exported under OS submodules (such as
 //! `linux::madvise`, `macos::{madvise, mach}`, and `windows::{mem_reset,
 //! offer}`) so callers and benchmarks can select or compare implementations
@@ -39,6 +42,9 @@
 mod cache;
 mod evict;
 mod sys;
+
+#[cfg(feature = "typed")]
+pub mod typed;
 
 use std::collections::hash_map::RandomState;
 

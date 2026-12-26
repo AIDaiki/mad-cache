@@ -36,10 +36,16 @@ exclude = ["hooks/"]
 # purgeable memory on macOS, or `windows-offer` to default to
 # `OfferVirtualMemory`/`ReclaimVirtualMemory` on Windows.
 default = []
+# Safe wrappers for fixed-size values, slices, and slice-tailed structs.
+typed = ["dep:zerocopy"]
 macos-mach = []
 windows-offer = []
 
 [dependencies]
+zerocopy = { version = "0.8.66", optional = true, features = ["alloc"] }
+
+[dev-dependencies]
+zerocopy = { version = "0.8.66", features = ["derive"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.192"
@@ -52,6 +58,7 @@ unsafe_code = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [package.metadata.docs.rs]
+features = ["typed"]
 targets = [
     "x86_64-unknown-linux-gnu",
     "aarch64-apple-darwin",

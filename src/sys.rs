@@ -22,6 +22,9 @@
 use std::fmt;
 use std::io;
 
+/// Minimum page size, and thus guaranteed alignment of non-empty mappings.
+pub(crate) const MIN_PAGE_SIZE: usize = 4096;
+
 #[cfg(target_os = "macos")]
 pub(crate) mod mach;
 #[cfg(any(
@@ -42,15 +45,15 @@ pub(crate) mod win_offer;
 )))]
 compile_error!("mad-cache supports Linux, Android, macOS, and Windows (8.1+ / 10+)");
 
-/// Error returned when a requested subslice range exceeds the length of a
-/// cached slice.
+/// A requested range exceeds the cached slice. Units are bytes for byte
+/// caches and trailing elements for typed caches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutOfBounds {
-    /// Requested starting byte offset.
+    /// Requested starting offset.
     pub offset: usize,
-    /// Requested byte length.
+    /// Requested length.
     pub len: usize,
-    /// Total byte length of the cached slice.
+    /// Total length of the cached slice.
     pub slice_len: usize,
 }
 

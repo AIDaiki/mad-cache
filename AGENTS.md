@@ -12,7 +12,7 @@ discardable-memory primitives on macOS and Windows. Priorities, in order:
    the kernel reclaims pages, and isolate all `unsafe` code inside a minimal
    platform storage module with a safe API.
 2. **Robustness.** Never panic on edge-case inputs such as 0-byte or 1-byte
-   slices, partial pages, runtime page sizes up to 64 KiB, or allocation
+   slices, partial pages, runtime page sizes from 4 to 64 KiB, or allocation
    failures.
 3. **Fast subslice reads and low overhead.** Copy only the requested subslice
    and verify only the pages it covers; keep book-keeping compact and safe.
@@ -24,6 +24,7 @@ discardable-memory primitives on macOS and Windows. Priorities, in order:
 | `Cargo.toml`                         | Crate manifest (`mad-cache` library)              |
 | `src/lib.rs`                         | Library root                                      |
 | `src/cache.rs`                       | Safe `HashCache` and `BTreeCache` wrappers        |
+| `src/typed.rs`                       | Optional typed caches for values and slice DSTs  |
 | `src/evict.rs`                       | Safe eviction policies (`NoEviction`, `Sieve`, `Lru`) |
 | `src/sys.rs`                         | Safe facade, sealed `Backend` trait, and wrappers |
 | `src/sys/madvise.rs`                 | Shared sentinel-verified backend (`MADV_FREE` etc.) |
@@ -72,7 +73,8 @@ Keep this table up to date when adding files or modules.
 * Use newer stable features when they help. Don't rewrite code just to lower
   the MSRV or aim to support compilers more than a year old.
 * Use the latest versions of dependencies, and keep the list of dependencies
-  as short as possible (target-gated OS bindings only where needed).
+  as short as possible. Target-gate OS bindings and keep `zerocopy` optional
+  for library users. The `typed` API must not expose discardable references.
 
 ## Checks
 
@@ -84,6 +86,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 ```
+
+Also run these checks with `--all-features` (except `cargo fmt`) to cover
+`typed` and the platform-specific default backends.
 
 ## Coding conventions
 

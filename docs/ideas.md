@@ -157,6 +157,16 @@ planned in [plan.md](plan.md).
   scan the completed bytes for sentinels where needed, end all borrows, and
   only then make the mapping reclaimable. Ordinary `insert` still scans its
   input on sentinel backends to avoid writing all-zero pages.
+* **D16.** Keep the byte caches unchanged and layer the optional `typed`
+  wrappers on top (API-1). `zerocopy::IntoBytes` excludes padding, so the
+  byte length minus the zero-tail header size uniquely determines the count
+  of nonzero-sized `SplitAt::Elem` elements. No per-entry type or length
+  metadata is needed. `FromBytes` is essential: even bytes copied before a
+  failed verification must be valid in a typed destination. Never lend out
+  a reference after initialization. A power-of-two page size of 4 to 64 KiB
+  guarantees 4 KiB alignment. Check sized values and tail elements at compile
+  time and check the full DST alignment at insertion, since the header can
+  require stricter alignment than its elements.
 
 ## Open questions
 
@@ -164,15 +174,14 @@ planned in [plan.md](plan.md).
 
 ## Ideas
 
-* **API-1. Optional typed-value wrappers (post-`0.1.0`).** Thin wrappers or
-  adapter traits for serializing/deserializing typed values on top of the raw
-  `u8` slice cache.
 * **EVICT-1. Additional policies if needed (post-`0.1.0`).** Because `Policy`
   is `#[non_exhaustive]`, policies such as S3-FIFO or logical-byte accounting
   can be added without breaking callers.
 
 ## Implemented
 
+* **API-1. Optional typed-value wrappers.** `typed::HashCache` and
+  `typed::BTreeCache` support sized values, slices, and slice DSTs (D16).
 * **OS-1. macOS discardable-memory backends.** Implemented `macos::madvise`
   (`MADV_FREE_REUSABLE`) and `macos::mach` (`mach_vm_purgable_control`) in
   "Add macOS madvise and Mach purgeable backends"
