@@ -93,9 +93,9 @@ Also run these checks with `--all-features` (except `cargo fmt`) to cover
 ## Coding conventions
 
 * Every source file starts with the Apache 2.0 license header
-  (`Copyright (C) 2026 Igor Pavlychev`). Copied helper scripts such as
-  `hooks/commit-msg` keep their original copyright header. Markdown files
-  don't have a license header.
+  (`Copyright (C) 2026 The Android Open Source Project`). Copied helper
+  scripts such as `hooks/commit-msg` keep their original copyright header.
+  Markdown files don't have a license header.
 * Library code never prints anything.
 * Use checked arithmetic for offsets, lengths, and page rounding.
 * All public items have doc comments (`missing_docs` is enabled).
