@@ -80,8 +80,10 @@ documented in [ideas.md](ideas.md).
   per-entry `Mutex` on `Mach` and `WinOffer`), reusing `Pinned` in `new_with`
   (D17). Done: "Add two-phase Pinned allocations and SharedStorage reads to
   sys" (Ie135c50deef57284767d5b5833c5421b9a7c6cd8db585ac37f1e0fdb99d7dc10).
-- [ ] **3.3.** Add ABA-safe `Evictor::on_hit_if` in `src/evict.rs` for
-  concurrent hit recording (D20).
+- [x] **3.3.** Add ABA-safe `Evictor::on_hit_if` in `src/evict.rs` for
+  concurrent hit recording (D20). Done: "Add Evictor::on_hit_if for ABA-safe
+  concurrent hit tracking"
+  (I45591c05cb0d5e18962449e3f3ac52851ba4bf02fbebe91ed7a9a0cd392fc0ef).
 - [ ] **3.4.** Implement `#![forbid(unsafe_code)]` concurrent single-flight
   engine, `PinnedBuf` / `Allocator` / `CachedSlice` / `AccessError`, sibling
   `SyncCache` (`blocking::Cache`) and `AsyncCache` (`asynchronous::Cache`)

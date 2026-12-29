@@ -550,6 +550,43 @@ impl<K> Evictor<K> {
         }
     }
 
+    /// Records a cache hit on `handle` only if `handle` currently refers to an
+    /// occupied slot whose stored key satisfies `pred`.
+    ///
+    /// Returns `true` if the hit was recorded (or under `Policy::NoEviction`),
+    /// and `false` if the slot was removed, cleared, or recycled for a
+    /// different entry.
+    #[allow(dead_code)] // Used by concurrent caches (step 3.4 / 3.6).
+    pub(crate) fn on_hit_if(&mut self, handle: Handle, pred: impl FnOnce(&K) -> bool) -> bool {
+        match &mut self.0 {
+            EvictorInner::NoEviction => true,
+            EvictorInner::Sieve { list, .. } => {
+                let Some(Slot::Occupied { key, visited, .. }) =
+                    list.slots.get_mut(handle.0 as usize)
+                else {
+                    return false;
+                };
+                if pred(key) {
+                    *visited = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            EvictorInner::Lru { list, .. } => {
+                let Some(Slot::Occupied { key, .. }) = list.slots.get(handle.0 as usize) else {
+                    return false;
+                };
+                if pred(key) {
+                    list.move_to_front(handle);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
     /// Unlinks an entry removed explicitly or detected as OS-reclaimed.
     pub(crate) fn on_remove(&mut self, handle: Handle) {
         match &mut self.0 {
@@ -849,6 +886,47 @@ mod tests {
             ev.check_invariants();
             assert!(handles.len() <= max_entries);
             assert!(total_bytes <= max_bytes);
+        }
+    }
+
+    #[test]
+    fn on_hit_if_guards_against_vacant_cleared_and_recycled_slots() {
+        // NoEviction returns true without invoking the predicate.
+        let mut no_ev: Evictor<(u32, u64)> = Evictor::new(Policy::NoEviction);
+        let dummy = no_ev
+            .on_insert_with(4096, || panic!("NoEviction must not clone"))
+            .unwrap();
+        assert!(no_ev.on_hit_if(dummy, |_| panic!("NoEviction must not inspect key")));
+
+        for policy in [
+            Policy::Lru(Limits::entries(2)),
+            Policy::Sieve(Limits::entries(2)),
+        ] {
+            let mut ev: Evictor<(u32, u64)> = Evictor::new(policy);
+            let h1 = ev.on_insert_with(4096, || (1, 100)).unwrap();
+            let h2 = ev.on_insert_with(4096, || (2, 200)).unwrap();
+
+            // Matching generation succeeds and protects entry 1 from eviction.
+            assert!(ev.on_hit_if(h1, |&(_, id)| id == 100));
+            // Mismatched generation is ignored.
+            assert!(!ev.on_hit_if(h2, |&(_, id)| id == 999));
+
+            // Entry 2 is evicted while entry 1 survives.
+            assert_eq!(ev.evict_one(), Some((2, 200)));
+            // Vacant slot returns false safely.
+            assert!(!ev.on_hit_if(h2, |_| true));
+
+            // Reusing h2's slot for a new generation rejects stale id 200.
+            let h3 = ev.on_insert_with(4096, || (3, 300)).unwrap();
+            assert_eq!(h3, h2);
+            assert!(!ev.on_hit_if(h2, |&(_, id)| id == 200));
+            assert!(ev.on_hit_if(h2, |&(_, id)| id == 300));
+
+            // Cleared evictor returns false without panicking.
+            ev.clear();
+            assert!(!ev.on_hit_if(h1, |_| true));
+            assert!(!ev.on_hit_if(Handle::DUMMY, |_| true));
+            ev.check_invariants();
         }
     }
 }
