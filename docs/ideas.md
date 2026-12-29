@@ -17,8 +17,11 @@ planned in [plan.md](plan.md).
 ### Project and safety boundary
 
 * **D1.** `mad-cache` is an independent Rust library crate (edition 2024,
-  latest stable toolchain, Apache License 2.0) with minimal dependencies. Its
-  git repository uses SHA-256 object format.
+  Apache License 2.0) with minimal dependencies. Its git repository uses
+  SHA-256 object format. Development uses the latest stable Rust, but
+  `rust-version` records the oldest release tested successfully with the
+  current crate. We adopt newer features when useful rather than rewriting
+  code to minimize the MSRV.
 * **D2.** Work is split into small, self-contained CLs, each passing `cargo
   fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`,
   and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`.
@@ -146,6 +149,24 @@ planned in [plan.md](plan.md).
   all-zero inserts jumped from `9.23` to `52.49 GiB/s` at 1 MiB (`5.7×`) and
   from `9.47` to `26.46 GiB/s` at 16 MiB (`2.8×`) with zero extra crate
   dependencies.
+* **D15.** `insert_with` and `try_insert_with` lend the caller a zeroed
+  `&mut [u8]` of the requested length in the final mapping. This avoids a
+  staging buffer without accepting arbitrary memory for OS reclamation.
+  Apply D9 before allocating, own the mapping before invoking the callback,
+  and release it on error or unwinding. After successful initialization,
+  scan the completed bytes for sentinels where needed, end all borrows, and
+  only then make the mapping reclaimable. Ordinary `insert` still scans its
+  input on sentinel backends to avoid writing all-zero pages.
+* **D16.** Keep the byte caches unchanged and layer the optional `typed`
+  wrappers on top (API-1). `zerocopy::IntoBytes` excludes padding, so the
+  byte length minus the zero-tail header size uniquely determines the count
+  of nonzero-sized `SplitAt::Elem` elements. No per-entry type or length
+  metadata is needed. `FromBytes` is essential: even bytes copied before a
+  failed verification must be valid in a typed destination. Never lend out
+  a reference after initialization. A power-of-two page size of 4 to 64 KiB
+  guarantees 4 KiB alignment. Check sized values and tail elements at compile
+  time and check the full DST alignment at insertion, since the header can
+  require stricter alignment than its elements.
 
 ## Open questions
 
@@ -153,15 +174,14 @@ planned in [plan.md](plan.md).
 
 ## Ideas
 
-* **API-1. Optional typed-value wrappers (post-`0.1.0`).** Thin wrappers or
-  adapter traits for serializing/deserializing typed values on top of the raw
-  `u8` slice cache.
 * **EVICT-1. Additional policies if needed (post-`0.1.0`).** Because `Policy`
   is `#[non_exhaustive]`, policies such as S3-FIFO or logical-byte accounting
   can be added without breaking callers.
 
 ## Implemented
 
+* **API-1. Optional typed-value wrappers (0.1.1).** `typed::HashCache` and
+  `typed::BTreeCache` support sized values, slices, and slice DSTs (D16).
 * **OS-1. macOS discardable-memory backends.** Implemented `macos::madvise`
   (`MADV_FREE_REUSABLE`) and `macos::mach` (`mach_vm_purgable_control`) in
   "Add macOS madvise and Mach purgeable backends"

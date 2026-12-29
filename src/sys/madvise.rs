@@ -51,8 +51,15 @@ const ZERO_PAGE_SENTINEL: u16 = u16::MAX;
 /// Size of a machine word used for sentinel scanning and verification.
 const WORD_SIZE: usize = size_of::<usize>();
 
-/// Returns the runtime OS page size, validated to be a power of two in
-/// `[size_of::<usize>(), 65536]`.
+fn validate_page_size(ps: usize) -> Result<usize, &'static str> {
+    if ps.is_power_of_two() && (super::MIN_PAGE_SIZE..=MAX_PAGE_SIZE).contains(&ps) {
+        Ok(ps)
+    } else {
+        Err("OS page size must be a power of two from 4 to 64 KiB")
+    }
+}
+
+/// Returns the validated runtime OS page size.
 #[cfg(unix)]
 pub(super) fn runtime_page_size() -> io::Result<usize> {
     static PAGE_SIZE: OnceLock<Result<usize, &'static str>> = OnceLock::new();
@@ -63,10 +70,7 @@ pub(super) fn runtime_page_size() -> io::Result<usize> {
         let Ok(ps) = usize::try_from(raw) else {
             return Err("sysconf(_SC_PAGESIZE) returned an invalid page size");
         };
-        if !ps.is_power_of_two() || !(WORD_SIZE..=MAX_PAGE_SIZE).contains(&ps) {
-            return Err("OS page size is outside the supported range (word size..=64 KiB)");
-        }
-        Ok(ps)
+        validate_page_size(ps)
     });
     res.map_err(|msg| io::Error::new(io::ErrorKind::Unsupported, msg))
 }
@@ -132,8 +136,7 @@ mod win32 {
     }
 }
 
-/// Returns the runtime OS page size on Windows, validated to be a power of two
-/// in `[size_of::<usize>(), 65536]`.
+/// Returns the validated runtime OS page size on Windows.
 #[cfg(windows)]
 pub(super) fn runtime_page_size() -> io::Result<usize> {
     static PAGE_SIZE: OnceLock<Result<usize, &'static str>> = OnceLock::new();
@@ -146,10 +149,7 @@ pub(super) fn runtime_page_size() -> io::Result<usize> {
             win32::GetSystemInfo(info.as_mut_ptr());
             info.assume_init().page_size as usize
         };
-        if !ps.is_power_of_two() || !(WORD_SIZE..=MAX_PAGE_SIZE).contains(&ps) {
-            return Err("OS page size is outside the supported range (word size..=64 KiB)");
-        }
-        Ok(ps)
+        validate_page_size(ps)
     });
     res.map_err(|msg| io::Error::new(io::ErrorKind::Unsupported, msg))
 }
@@ -537,9 +537,42 @@ impl Discardable {
     /// Allocates an OS mapping holding `data`, records per-page sentinels, and
     /// marks the mapping discardable.
     pub(crate) fn new(data: &[u8]) -> io::Result<Self> {
+        Self::build(data.len(), |dst, page_size, sentinels| {
+            // Scan the source so all-zero pages need not be faulted in at
+            // the destination. Fresh anonymous memory already reads as zero.
+            fill_sentinels(data, page_size, sentinels);
+            let pages = dst.chunks_mut(page_size).zip(data.chunks(page_size));
+            for ((out, src), &sentinel) in pages.zip(sentinels.iter()) {
+                if sentinel != ZERO_PAGE_SENTINEL {
+                    out.copy_from_slice(src);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Initializes the final mapping and scans the completed bytes in place.
+    pub(crate) fn new_with(
+        len: usize,
+        init: impl FnOnce(&mut [u8]) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Self::build(len, |dst, page_size, sentinels| {
+            init(dst)?;
+            fill_sentinels(dst, page_size, sentinels);
+            Ok(())
+        })
+    }
+
+    /// Populates the mapping and its sentinel table while the pages are
+    /// ordinary, exclusively owned memory. Only then allow OS reclamation.
+    fn build(
+        len: usize,
+        populate: impl FnOnce(&mut [u8], usize, &mut [u16]) -> io::Result<()>,
+    ) -> io::Result<Self> {
         let page_size = runtime_page_size()?;
-        let mapped_len = Self::mapped_len_for(data.len())?;
+        let mapped_len = Self::mapped_len_for(len)?;
         if mapped_len == 0 {
+            populate(&mut [], page_size, &mut [])?;
             return Ok(Self {
                 ptr: NonNull::dangling(),
                 len: 0,
@@ -550,8 +583,7 @@ impl Discardable {
         }
         let num_pages = mapped_len / page_size;
 
-        // Compute sentinels and reserve normal-memory metadata before mapping
-        // so OOM here never leaves a transient OS mapping.
+        // Reserve normal-memory metadata before allocating the mapping.
         let mut sentinels = Vec::new();
         sentinels.try_reserve_exact(num_pages).map_err(|_| {
             io::Error::new(
@@ -560,43 +592,24 @@ impl Discardable {
             )
         })?;
         sentinels.resize(num_pages, ZERO_PAGE_SENTINEL);
-        fill_sentinels(data, page_size, &mut sentinels);
+        let sentinels = sentinels.into_boxed_slice();
 
-        let ptr = os_alloc(mapped_len)?;
-
-        // Construct `Self` immediately so `Drop` releases the mapping if
-        // `os_mark_discardable` fails.
-        let buf = Self {
-            ptr,
-            len: data.len(),
+        // Own the mapping before calling user code so errors and unwinding
+        // both run `Drop`.
+        let mut buf = Self {
+            ptr: os_alloc(mapped_len)?,
+            len,
             mapped_len,
             page_size,
-            sentinels: sentinels.into_boxed_slice(),
+            sentinels,
         };
 
-        // Copy only non-zero pages into the freshly mapped zero-filled memory.
-        // All-zero pages remain untouched (zero-filled by the OS without
-        // faulting in physical frames).
-        for (page_idx, (chunk, &sentinel)) in
-            data.chunks(page_size).zip(buf.sentinels.iter()).enumerate()
-        {
-            if sentinel == ZERO_PAGE_SENTINEL {
-                continue;
-            }
-            let dst_offset = page_idx * page_size;
-            // SAFETY: `dst_offset + chunk.len() <= data.len() <= mapped_len`,
-            // the mapping is writable and disjoint from `data`, and `ptr` is
-            // valid for `mapped_len` bytes.
-            #[allow(unsafe_code)]
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    chunk.as_ptr(),
-                    buf.ptr.as_ptr().add(dst_offset),
-                    chunk.len(),
-                );
-            }
-        }
-
+        // SAFETY: `buf` exclusively owns one fresh, zero-filled, writable
+        // allocation. `len <= mapped_len <= isize::MAX`. The borrow cannot
+        // escape `populate` and ends before the mapping becomes discardable.
+        #[allow(unsafe_code)]
+        let dst = unsafe { std::slice::from_raw_parts_mut(buf.ptr.as_ptr(), len) };
+        populate(dst, page_size, &mut buf.sentinels)?;
         os_mark_discardable(buf.ptr, buf.mapped_len)?;
         Ok(buf)
     }
@@ -704,6 +717,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn page_sizes_guarantee_typed_alignment_and_fit_sentinel_offsets() {
+        for ps in [0, 2048, 4095, 6144, 65537, 131072] {
+            assert!(validate_page_size(ps).is_err());
+        }
+        for ps in [4096, 8192, 16384, 32768, 65536] {
+            assert_eq!(validate_page_size(ps), Ok(ps));
+        }
+    }
+
+    #[test]
     fn find_sentinel_all_zero_pages_up_to_64k() {
         for size in [1, 7, 8, 4096, 16384, 65536] {
             let zeros = vec![0u8; size];
@@ -809,6 +832,31 @@ mod tests {
         let mut dst = [0xffu8; 1];
         assert!(d.read_range_checked(0, &mut dst));
         assert_eq!(dst, [0]);
+    }
+
+    #[test]
+    fn initializer_writes_final_mapping_before_sentinel_scan() {
+        let ps = runtime_page_size().unwrap();
+        let mut address = 0;
+        let mut d = Discardable::new_with(ps * 2 + 1, |dst| {
+            address = dst.as_ptr().addr();
+            dst[ps - 1] = 1;
+            dst[ps * 2] = 2;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(address, d.ptr.as_ptr().addr());
+        assert_eq!(
+            d.sentinels.as_ref(),
+            &[(ps - WORD_SIZE) as u16, ZERO_PAGE_SENTINEL, 0]
+        );
+
+        d.force_discard_page(1);
+        d.force_discard_page(2);
+        let mut dst = [0xff; 2];
+        assert!(d.read_range_checked(ps - 1, &mut dst));
+        assert_eq!(dst, [1, 0]);
+        assert!(!d.read_range_checked(ps * 2, &mut dst[..1]));
     }
 
     #[test]

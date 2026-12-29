@@ -14,6 +14,13 @@ automatically under memory pressure.
   supporting borrowed lookups (`Borrow<Q>`). Values are `u8` slices (0-byte and
   1-byte slices work cleanly without panicking; deciding whether a slice
   warrants `mmap`/`madvise` belongs to the caller).
+* **In-place insertion.** `insert_with` lets you construct a value directly in
+  its final mapping. `try_insert_with` also lets the callback return an I/O
+  error, for example when reading from a file. Neither requires an extra
+  buffer or a copy of the completed value.
+* **Optional typed caches.** The `typed` feature supports fixed-size values,
+  slices and structs ending in a slice, including reads of individual tail
+  elements or ranges without copying the whole value.
 * **Subslice reads.** `get_range_into` and `get_range` copy any subslice into a
   caller buffer or `Vec<u8>`, touching and verifying only the backing pages
   covered by that range. Full-slice `get` and reusable-buffer `get_into` are
@@ -24,8 +31,8 @@ automatically under memory pressure.
   the requested bytes first, issues an `AcqRel` fence, and then volatile-reads
   a per-page non-zero aligned `usize` sentinel word. A `u16` offset of `0xffff`
   marks an all-zero page, which requires no verification and allocates no
-  physical frame on insert. Page size is queried at runtime (up to 64 KiB,
-  handling 4 KiB and 16 KiB pages).
+  physical frame when copying a slice with `insert`. Page size is queried
+  at runtime and must be a power of two from 4 to 64 KiB.
 * **OS-native purgeable / offer backends.** On macOS, a Mach backend
   (`mach_vm_allocate(..., VM_FLAGS_PURGABLE)` + `mach_vm_purgable_control`) is
   provided alongside `madvise(MADV_FREE_REUSABLE)` under
@@ -71,6 +78,90 @@ ordered.insert(1u64, b"hello").unwrap();
 assert_eq!(ordered.get(&1).as_deref(), Some(b"hello".as_slice()));
 ```
 
+### Writing directly into the cache
+
+```rust
+use mad_cache::{HashCache, Policy};
+use std::io::Read;
+
+let mut cache = HashCache::new(Policy::NoEviction);
+cache
+    .insert_with("block", 4096, |dst| {
+        for (i, byte) in dst.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+    })
+    .unwrap();
+
+let mut input = b"hello".as_slice();
+cache
+    .try_insert_with("message", 5, |dst| input.read_exact(dst))
+    .unwrap();
+```
+
+Both caches pass the callback exactly the requested number of zeroed bytes,
+including an empty slice for length zero. The memory is ordinary writable
+memory for the duration of the call. After the callback returns, the cache
+records any required page sentinels and makes the mapping reclaimable.
+
+As with `insert`, the cache removes any old value for the key first. If the
+new value exceeds policy limits, the cache returns `Ok(false)` without
+calling the initializer or evicting other keys. Otherwise, any necessary
+victims are evicted before allocation. An initializer error releases the
+mapping without installing partial data or restoring removed entries.
+
+### Typed values and slice-tailed structs
+
+Starting with 0.1.1, enable `typed` for typed caches. Add `zerocopy` with
+`derive` if you define custom types such as `Frame` below.
+
+```toml
+[dependencies]
+mad-cache = { version = "0.1.1", features = ["typed"] }
+zerocopy = { version = "0.8.66", features = ["derive"] }
+```
+
+```rust
+use mad_cache::{Policy, typed::HashCache};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, SplitAt};
+
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, SplitAt)]
+struct Frame {
+    width: u32,
+    pixels: [u32],
+}
+
+let mut cache = HashCache::<u64, Frame>::new(Policy::NoEviction);
+cache
+    .insert_with(1, 640 * 480, |frame| {
+        frame.width = 640;
+        frame.pixels.fill(0xff112233);
+    })
+    .unwrap();
+
+// Read one row, not the header or the other rows.
+let mut row = [0u32; 640];
+if cache.get_range_into(&1, 640, &mut row).unwrap() {
+    assert_eq!(row[0], 0xff112233);
+}
+let whole: Option<Box<Frame>> = cache.get(&1);
+```
+
+`typed::BTreeCache` has the same operations. For `[T]` and structs ending in
+`[T]`, counts and ranges refer to tail elements, not bytes. `get` returns
+an owned `Box` including the header, while `get_into` reuses a matching
+caller-owned destination. For a fixed-size `T`, omit `SplitAt` and the count:
+`cache.insert_with(key, |value| ...)` initializes one `T`, and `get` returns
+`Option<T>`. `try_insert_with` supports fallible initialization in both cases.
+
+Values must accept every bit pattern and have no padding or drop glue. Sized
+values and tail elements must be nonzero-sized and aligned to at most 4 KiB.
+A DST requiring more than 4 KiB alignment due to its header is rejected on
+insertion. Empty tails are valid. The writable borrow ends before the OS
+can reclaim the memory. Reads copy and verify the requested data. Use the
+destination only after a successful read.
+
 ## Oversubscribing RAM (256 GiB stress test)
 
 Inserting more data than physical RAM and swap combined **works safely on
@@ -107,9 +198,9 @@ the full measurements. For workloads with unbounded distinct keys, prefer
 `Policy::Sieve(Limits::both(...))` or `Policy::Lru(Limits::both(...))` — or
 `Limits::entries(...)` when leaving physical RAM management to the OS.
 
-## Status
+## Supported platforms
 
-`0.1.0` implements:
+`mad-cache` 0.1.1 supports the following backends:
 * **Linux / Android:** `linux::madvise` (`MADV_FREE`), tested directly.
 * **macOS:** both `macos::madvise` (`MADV_FREE_REUSABLE`, default) and
   `macos::mach` (`mach_vm_purgable_control`, opt-in via `--features
@@ -118,12 +209,14 @@ the full measurements. For workloads with unbounded distinct keys, prefer
 * **Windows (8.1+ / 10+):** both `windows::mem_reset` (`VirtualAlloc` +
   `MEM_RESET`, default) and `windows::offer` (`OfferVirtualMemory` /
   `ReclaimVirtualMemory`, opt-in via `--features windows-offer`), zero external
-  dependencies, tested and benchmarked on Windows
+  dependencies by default, tested and benchmarked on Windows
   ([docs/research/windows-backends.md](docs/research/windows-backends.md)).
 
 ## Building and testing
 
-`mad-cache` uses Rust edition 2024 and the latest stable toolchain:
+`mad-cache` uses Rust edition 2024. The `rust-version` field in
+[Cargo.toml](Cargo.toml) gives the oldest Rust release tested successfully
+with this version of the crate. For development, use the latest stable Rust:
 
 ```sh
 cargo test
@@ -131,6 +224,7 @@ cargo test
 
 ## Documentation
 
+* [CHANGELOG.md](CHANGELOG.md): release notes, including what's new in 0.1.1.
 * [AGENTS.md](AGENTS.md): guide for contributors, both humans and AI agents.
 * [docs/ideas.md](docs/ideas.md): design decisions, open questions, and ideas.
 * [docs/plan.md](docs/plan.md): ordered development plan.

@@ -12,7 +12,7 @@ discardable-memory primitives on macOS and Windows. Priorities, in order:
    the kernel reclaims pages, and isolate all `unsafe` code inside a minimal
    platform storage module with a safe API.
 2. **Robustness.** Never panic on edge-case inputs such as 0-byte or 1-byte
-   slices, partial pages, runtime page sizes up to 64 KiB, or allocation
+   slices, partial pages, runtime page sizes from 4 to 64 KiB, or allocation
    failures.
 3. **Fast subslice reads and low overhead.** Copy only the requested subslice
    and verify only the pages it covers; keep book-keeping compact and safe.
@@ -24,6 +24,7 @@ discardable-memory primitives on macOS and Windows. Priorities, in order:
 | `Cargo.toml`                         | Crate manifest (`mad-cache` library)              |
 | `src/lib.rs`                         | Library root                                      |
 | `src/cache.rs`                       | Safe `HashCache` and `BTreeCache` wrappers        |
+| `src/typed.rs`                       | Optional typed caches for values and slice DSTs  |
 | `src/evict.rs`                       | Safe eviction policies (`NoEviction`, `Sieve`, `Lru`) |
 | `src/sys.rs`                         | Safe facade, sealed `Backend` trait, and wrappers |
 | `src/sys/madvise.rs`                 | Shared sentinel-verified backend (`MADV_FREE` etc.) |
@@ -39,6 +40,7 @@ discardable-memory primitives on macOS and Windows. Priorities, in order:
 | `docs/research/overcommit-256gib.md` | 256 GiB oversubscription test results (D10)       |
 | `hooks/commit-msg`                   | Commit hook adding Change-Id lines for Gerrit     |
 | `README.md`                          | User documentation                                |
+| `CHANGELOG.md`                       | User-visible changes by release                   |
 | `AGENTS.md`                          | This file                                         |
 | `LICENSE`                            | Apache License 2.0                                |
 
@@ -55,15 +57,24 @@ Keep this table up to date when adding files or modules.
   with `#![forbid(unsafe_code)]`.
 * Every `unsafe` block carries a `// SAFETY:` comment explaining every
   invariant it relies on.
-* Never expose a `&[u8]` reference pointing into `MADV_FREE` memory, because
-  the kernel may replace reclaimed pages asynchronously.
+* Never expose a Rust slice into discardable memory: the kernel may replace
+  reclaimed pages asynchronously. `insert_with` and `try_insert_with` may
+  lend `&mut [u8]` only during initialization, before the mapping becomes
+  discardable. The mapping must already have an owner that frees it on error
+  or unwinding.
 
 ## Toolchain and dependencies
 
-* Rust edition 2024 and the latest stable toolchain. `rust-version` in
-  `Cargo.toml` is bumped freely: supporting old compilers is a non-goal.
+* Use Rust edition 2024 and the latest stable toolchain for development.
+* Set `rust-version` in `Cargo.toml` to the oldest Rust release on which the
+  current crate has passed `cargo test`. Verify a new minimum on that
+  toolchain before declaring it. A new stable release alone is not a reason
+  to raise the minimum.
+* Use newer stable features when they help. Don't rewrite code just to lower
+  the MSRV or aim to support compilers more than a year old.
 * Use the latest versions of dependencies, and keep the list of dependencies
-  as short as possible (target-gated OS bindings only where needed).
+  as short as possible. Target-gate OS bindings and keep `zerocopy` optional
+  for library users. The `typed` API must not expose discardable references.
 
 ## Checks
 
@@ -75,6 +86,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 ```
+
+Also run these checks with `--all-features` (except `cargo fmt`) to cover
+`typed` and the platform-specific default backends.
 
 ## Coding conventions
 

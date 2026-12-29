@@ -22,6 +22,9 @@
 use std::fmt;
 use std::io;
 
+/// Minimum page size, and thus guaranteed alignment of non-empty mappings.
+pub(crate) const MIN_PAGE_SIZE: usize = 4096;
+
 #[cfg(target_os = "macos")]
 pub(crate) mod mach;
 #[cfg(any(
@@ -42,15 +45,15 @@ pub(crate) mod win_offer;
 )))]
 compile_error!("mad-cache supports Linux, Android, macOS, and Windows (8.1+ / 10+)");
 
-/// Error returned when a requested subslice range exceeds the length of a
-/// cached slice.
+/// A requested range exceeds the cached slice. Units are bytes for byte
+/// caches and trailing elements for typed caches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutOfBounds {
-    /// Requested starting byte offset.
+    /// Requested starting offset.
     pub offset: usize,
-    /// Requested byte length.
+    /// Requested length.
     pub len: usize,
-    /// Total byte length of the cached slice.
+    /// Total length of the cached slice.
     pub slice_len: usize,
 }
 
@@ -84,6 +87,11 @@ pub(crate) mod sealed {
         /// Copies `data` into freshly allocated discardable memory and marks it
         /// reclaimable by the OS.
         fn new(data: &[u8]) -> io::Result<Self>;
+
+        /// Initializes exactly `len` zeroed bytes in the final mapping before
+        /// allowing reclamation. No borrow of the mapping can escape `init`.
+        fn new_with(len: usize, init: impl FnOnce(&mut [u8]) -> io::Result<()>)
+        -> io::Result<Self>;
 
         /// Returns the logical byte length of the cached slice.
         fn len(&self) -> usize;
@@ -175,6 +183,10 @@ impl sealed::Storage for Madvise {
         madvise::Discardable::new(data).map(Self)
     }
 
+    fn new_with(len: usize, init: impl FnOnce(&mut [u8]) -> io::Result<()>) -> io::Result<Self> {
+        madvise::Discardable::new_with(len, init).map(Self)
+    }
+
     fn len(&self) -> usize {
         self.0.len()
     }
@@ -237,6 +249,10 @@ impl sealed::Storage for Mach {
         mach::Discardable::new(data).map(Self)
     }
 
+    fn new_with(len: usize, init: impl FnOnce(&mut [u8]) -> io::Result<()>) -> io::Result<Self> {
+        mach::Discardable::new_with(len, init).map(Self)
+    }
+
     fn len(&self) -> usize {
         self.0.len()
     }
@@ -292,6 +308,10 @@ impl sealed::Storage for WinOffer {
 
     fn new(data: &[u8]) -> io::Result<Self> {
         win_offer::Discardable::new(data).map(Self)
+    }
+
+    fn new_with(len: usize, init: impl FnOnce(&mut [u8]) -> io::Result<()>) -> io::Result<Self> {
+        win_offer::Discardable::new_with(len, init).map(Self)
     }
 
     fn len(&self) -> usize {

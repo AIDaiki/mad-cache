@@ -18,8 +18,8 @@
 //! Unlike the sentinel-verified [`super::madvise`] (`VirtualAlloc(MEM_RESET)`)
 //! backend, Windows tracks offered page state directly in the memory manager:
 //! * On insert, committed `PAGE_READWRITE` pages are allocated via
-//!   `VirtualAlloc`, populated with a single `memcpy` (no per-page sentinel
-//!   scan and no sentinel metadata table), and offered with
+//!   `VirtualAlloc`, populated by a copy or an initializer (no sentinel scan
+//!   or metadata table), and offered with
 //!   `OfferVirtualMemory(..., VmOfferPriorityNormal)`. While offered, pages
 //!   are marked inaccessible and removed from the working set.
 //! * On read, only the page-aligned subrange covering the requested subslice
@@ -134,9 +134,21 @@ impl Discardable {
     /// Allocates committed `PAGE_READWRITE` pages holding `data` and offers
     /// them to Windows via `OfferVirtualMemory`.
     pub(crate) fn new(data: &[u8]) -> io::Result<Self> {
+        Self::new_with(data.len(), |dst| {
+            dst.copy_from_slice(data);
+            Ok(())
+        })
+    }
+
+    /// Initializes freshly committed pages before offering them to Windows.
+    pub(crate) fn new_with(
+        len: usize,
+        init: impl FnOnce(&mut [u8]) -> io::Result<()>,
+    ) -> io::Result<Self> {
         let page_size = runtime_page_size()?;
-        let mapped_len = Self::mapped_len_for(data.len())?;
+        let mapped_len = Self::mapped_len_for(len)?;
         if mapped_len == 0 {
+            init(&mut [])?;
             return Ok(Self {
                 ptr: NonNull::dangling(),
                 len: 0,
@@ -148,24 +160,22 @@ impl Discardable {
 
         let ptr = os_alloc(mapped_len)?;
 
-        // Construct `Self` immediately so `Drop` releases the mapping if
-        // `OfferVirtualMemory` fails.
+        // Own the mapping before calling user code so errors and unwinding
+        // both run `Drop`.
         let buf = Self {
             ptr,
-            len: data.len(),
+            len,
             mapped_len,
             page_size,
             discarded: false,
         };
 
-        // Pages are freshly committed `PAGE_READWRITE` and not yet offered.
-        //
-        // SAFETY: `data.len() <= mapped_len`, the mapping is writable and
-        // disjoint from `data`, and `buf.ptr` is valid for `mapped_len` bytes.
+        // SAFETY: `buf` exclusively owns a zero-filled `PAGE_READWRITE`
+        // allocation, not yet offered. `len <= mapped_len <= isize::MAX`.
+        // The mutable borrow ends before `OfferVirtualMemory` below.
         #[allow(unsafe_code)]
-        unsafe {
-            ptr::copy_nonoverlapping(data.as_ptr(), buf.ptr.as_ptr(), data.len());
-        }
+        let dst = unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), len) };
+        init(dst)?;
 
         // SAFETY: `buf.ptr` is page-aligned and valid for `buf.mapped_len`
         // bytes (a multiple of `page_size`) of committed `PAGE_READWRITE`

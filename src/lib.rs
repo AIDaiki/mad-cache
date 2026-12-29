@@ -18,12 +18,18 @@
 //! Cached byte slices live in discardable virtual memory that the kernel may
 //! reclaim under memory pressure, while book-keeping structures live in normal
 //! memory. Reads copy the requested subslice and verify that the backing pages
-//! were not reclaimed.
+//! were not reclaimed. Use `insert` to copy an existing slice, or
+//! [`HashCache::insert_with`] and [`BTreeCache::insert_with`] to write
+//! directly into the mapping before it becomes reclaimable. Their
+//! `try_insert_with` variants accept fallible initializers.
 //!
 //! Two cache containers are provided at the crate root using the platform
 //! default backend:
 //! * [`HashCache`], backed by [`std::collections::HashMap`];
 //! * [`BTreeCache`], backed by [`std::collections::BTreeMap`].
+//!
+//! The optional `typed` feature adds `typed::HashCache` and
+//! `typed::BTreeCache` for fixed-size values, slices, and slice-tailed structs.
 //!
 //! Specific platform backends are also exported under OS submodules (such as
 //! `linux::madvise`, `macos::{madvise, mach}`, and `windows::{mem_reset,
@@ -36,6 +42,9 @@
 mod cache;
 mod evict;
 mod sys;
+
+#[cfg(feature = "typed")]
+pub mod typed;
 
 use std::collections::hash_map::RandomState;
 
