@@ -474,6 +474,185 @@ fn os_force_discard_range(ptr: NonNull<u8>, byte_offset: usize, len: usize) {
     );
 }
 
+/// Non-discardable OS mapping that can be safely borrowed as `&[u8]` /
+/// `&mut [u8]` before being converted into a discardable [`Discardable`]
+/// buffer.
+pub(crate) struct Pinned {
+    /// Base pointer of the OS mapping, or dangling when `mapped_len == 0`.
+    ptr: NonNull<u8>,
+    /// Logical length of the slice.
+    len: usize,
+    /// Length of the OS allocation in bytes (multiple of `page_size`, or 0).
+    mapped_len: usize,
+    /// Runtime page size in bytes.
+    page_size: usize,
+    /// Pre-reserved per-page sentinel table populated when converting into
+    /// [`Discardable`].
+    sentinels: Box<[u16]>,
+}
+
+// SAFETY: `Pinned` uniquely owns its anonymous OS mapping and freeing it from
+// another thread is sound.
+#[allow(unsafe_code)]
+unsafe impl Send for Pinned {}
+
+// SAFETY: Shared references only read immutable metadata and ordinary
+// non-discardable pages; mutation requires `&mut self`, and marking the
+// mapping discardable consumes `self` by value.
+#[allow(unsafe_code)]
+unsafe impl Sync for Pinned {}
+
+impl fmt::Debug for Pinned {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MadvisePinned")
+            .field("len", &self.len)
+            .field("mapped_len", &self.mapped_len)
+            .field("page_size", &self.page_size)
+            .finish()
+    }
+}
+
+impl Pinned {
+    /// Allocates a fresh zero-initialized non-discardable OS mapping of `len`
+    /// bytes.
+    pub(crate) fn new(len: usize) -> io::Result<Self> {
+        let page_size = runtime_page_size()?;
+        let mapped_len = Discardable::mapped_len_for(len)?;
+        if mapped_len == 0 {
+            return Ok(Self {
+                ptr: NonNull::dangling(),
+                len: 0,
+                mapped_len: 0,
+                page_size,
+                sentinels: Box::new([]),
+            });
+        }
+        let num_pages = mapped_len / page_size;
+
+        // Reserve normal-memory metadata before allocating the OS mapping.
+        let mut sentinels = Vec::new();
+        sentinels.try_reserve_exact(num_pages).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "failed to allocate page sentinel table",
+            )
+        })?;
+        sentinels.resize(num_pages, ZERO_PAGE_SENTINEL);
+        let sentinels = sentinels.into_boxed_slice();
+
+        Ok(Self {
+            ptr: os_alloc(mapped_len)?,
+            len,
+            mapped_len,
+            page_size,
+            sentinels,
+        })
+    }
+
+    /// Allocates a non-discardable mapping initialized from `data`, skipping
+    /// writes on all-zero pages so fresh anonymous frames are not faulted in.
+    pub(crate) fn from_slice(data: &[u8]) -> io::Result<Self> {
+        let mut pinned = Self::new(data.len())?;
+        if pinned.mapped_len != 0 {
+            let page_size = pinned.page_size;
+            let pages = pinned
+                .as_mut_slice()
+                .chunks_mut(page_size)
+                .zip(data.chunks(page_size));
+            for (out, src) in pages {
+                if find_sentinel_inner(src) != ZERO_PAGE_SENTINEL {
+                    out.copy_from_slice(src);
+                }
+            }
+        }
+        Ok(pinned)
+    }
+
+    /// Returns the logical byte length of the slice.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns the OS-mapped byte length of the region.
+    pub(crate) fn mapped_len(&self) -> usize {
+        self.mapped_len
+    }
+
+    /// Borrows the non-discardable mapping as an immutable byte slice.
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        if self.len == 0 {
+            return &[];
+        }
+        // SAFETY: `self` owns a live, zero-initialized, non-discardable
+        // mapping with `self.len <= self.mapped_len <= isize::MAX`.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::slice::from_raw_parts(self.ptr.as_ptr(), self.len)
+        }
+    }
+
+    /// Borrows the non-discardable mapping as a mutable byte slice.
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.len == 0 {
+            return &mut [];
+        }
+        // SAFETY: `self` exclusively owns a live, zero-initialized,
+        // non-discardable mapping with `self.len <= self.mapped_len <=
+        // isize::MAX`.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len)
+        }
+    }
+
+    /// Scans per-page sentinels and marks the mapping OS-discardable.
+    pub(crate) fn into_discardable(mut self) -> io::Result<Discardable> {
+        if self.mapped_len != 0 {
+            let page_size = self.page_size;
+            // SAFETY: `self` exclusively owns a live, non-discardable mapping
+            // with `self.len <= self.mapped_len <= isize::MAX`, and the borrow
+            // ends before `finish_discardable` advises the OS.
+            #[allow(unsafe_code)]
+            let slice = unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) };
+            fill_sentinels(slice, page_size, &mut self.sentinels);
+        }
+        self.finish_discardable()
+    }
+
+    /// Transfers ownership of the mapping into a [`Discardable`] and marks it
+    /// discardable after `self.sentinels` has already been populated.
+    fn finish_discardable(mut self) -> io::Result<Discardable> {
+        let ptr = self.ptr;
+        let len = self.len;
+        let mapped_len = self.mapped_len;
+        let page_size = self.page_size;
+        let sentinels = std::mem::take(&mut self.sentinels);
+        // Transfer ownership before `os_mark_discardable` so `Discardable`'s
+        // `Drop` frees the mapping if advising fails, and `Pinned::drop` is a
+        // no-op.
+        self.mapped_len = 0;
+        let buf = Discardable {
+            ptr,
+            len,
+            mapped_len,
+            page_size,
+            sentinels,
+        };
+        if mapped_len != 0 {
+            os_mark_discardable(buf.ptr, buf.mapped_len)?;
+        }
+        Ok(buf)
+    }
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        if self.mapped_len != 0 {
+            os_free(self.ptr, self.mapped_len);
+        }
+    }
+}
+
 /// Sentinel-verified discardable byte buffer (`madvise(MADV_FREE)` on Linux,
 /// `madvise(MADV_FREE_REUSABLE)` on macOS, `VirtualAlloc(MEM_RESET)` on
 /// Windows).
@@ -496,8 +675,10 @@ pub(crate) struct Discardable {
 #[allow(unsafe_code)]
 unsafe impl Send for Discardable {}
 
-// SAFETY: Shared references only read immutable metadata; all reads from the
-// mapping require `&mut self`, preventing unsynchronized concurrent access.
+// SAFETY: All fields are immutable after construction, no user-space writes
+// occur after `Discardable` is created, and concurrent reads only issue raw
+// pointer loads (`copy_nonoverlapping` + `read_volatile`) without forming
+// `&[u8]` references into discardable memory.
 #[allow(unsafe_code)]
 unsafe impl Sync for Discardable {}
 
@@ -537,18 +718,25 @@ impl Discardable {
     /// Allocates an OS mapping holding `data`, records per-page sentinels, and
     /// marks the mapping discardable.
     pub(crate) fn new(data: &[u8]) -> io::Result<Self> {
-        Self::build(data.len(), |dst, page_size, sentinels| {
+        let mut pinned = Pinned::new(data.len())?;
+        if pinned.mapped_len != 0 {
+            let page_size = pinned.page_size;
             // Scan the source so all-zero pages need not be faulted in at
             // the destination. Fresh anonymous memory already reads as zero.
-            fill_sentinels(data, page_size, sentinels);
+            fill_sentinels(data, page_size, &mut pinned.sentinels);
+            // SAFETY: `pinned` exclusively owns a fresh, zero-filled,
+            // non-discardable mapping with `data.len() == pinned.len <=
+            // pinned.mapped_len <= isize::MAX`.
+            #[allow(unsafe_code)]
+            let dst = unsafe { std::slice::from_raw_parts_mut(pinned.ptr.as_ptr(), pinned.len) };
             let pages = dst.chunks_mut(page_size).zip(data.chunks(page_size));
-            for ((out, src), &sentinel) in pages.zip(sentinels.iter()) {
+            for ((out, src), &sentinel) in pages.zip(pinned.sentinels.iter()) {
                 if sentinel != ZERO_PAGE_SENTINEL {
                     out.copy_from_slice(src);
                 }
             }
-            Ok(())
-        })
+        }
+        pinned.finish_discardable()
     }
 
     /// Initializes the final mapping and scans the completed bytes in place.
@@ -556,62 +744,9 @@ impl Discardable {
         len: usize,
         init: impl FnOnce(&mut [u8]) -> io::Result<()>,
     ) -> io::Result<Self> {
-        Self::build(len, |dst, page_size, sentinels| {
-            init(dst)?;
-            fill_sentinels(dst, page_size, sentinels);
-            Ok(())
-        })
-    }
-
-    /// Populates the mapping and its sentinel table while the pages are
-    /// ordinary, exclusively owned memory. Only then allow OS reclamation.
-    fn build(
-        len: usize,
-        populate: impl FnOnce(&mut [u8], usize, &mut [u16]) -> io::Result<()>,
-    ) -> io::Result<Self> {
-        let page_size = runtime_page_size()?;
-        let mapped_len = Self::mapped_len_for(len)?;
-        if mapped_len == 0 {
-            populate(&mut [], page_size, &mut [])?;
-            return Ok(Self {
-                ptr: NonNull::dangling(),
-                len: 0,
-                mapped_len: 0,
-                page_size,
-                sentinels: Box::new([]),
-            });
-        }
-        let num_pages = mapped_len / page_size;
-
-        // Reserve normal-memory metadata before allocating the mapping.
-        let mut sentinels = Vec::new();
-        sentinels.try_reserve_exact(num_pages).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                "failed to allocate page sentinel table",
-            )
-        })?;
-        sentinels.resize(num_pages, ZERO_PAGE_SENTINEL);
-        let sentinels = sentinels.into_boxed_slice();
-
-        // Own the mapping before calling user code so errors and unwinding
-        // both run `Drop`.
-        let mut buf = Self {
-            ptr: os_alloc(mapped_len)?,
-            len,
-            mapped_len,
-            page_size,
-            sentinels,
-        };
-
-        // SAFETY: `buf` exclusively owns one fresh, zero-filled, writable
-        // allocation. `len <= mapped_len <= isize::MAX`. The borrow cannot
-        // escape `populate` and ends before the mapping becomes discardable.
-        #[allow(unsafe_code)]
-        let dst = unsafe { std::slice::from_raw_parts_mut(buf.ptr.as_ptr(), len) };
-        populate(dst, page_size, &mut buf.sentinels)?;
-        os_mark_discardable(buf.ptr, buf.mapped_len)?;
-        Ok(buf)
+        let mut pinned = Pinned::new(len)?;
+        init(pinned.as_mut_slice())?;
+        pinned.into_discardable()
     }
 
     /// Returns the logical byte length of the stored slice.
@@ -632,7 +767,7 @@ impl Discardable {
 
     /// Copies `offset..offset + dst.len()` into `dst` and verifies all touched
     /// pages. Caller must have already verified `offset + dst.len() <= self.len`.
-    pub(crate) fn read_range_checked(&mut self, offset: usize, dst: &mut [u8]) -> bool {
+    pub(crate) fn read_range_checked(&self, offset: usize, dst: &mut [u8]) -> bool {
         debug_assert!(offset.checked_add(dst.len()).is_some_and(|e| e <= self.len));
         if dst.is_empty() {
             return true;
@@ -683,7 +818,7 @@ impl Discardable {
 
     /// Discards all backing pages immediately for testing.
     #[cfg(test)]
-    pub(crate) fn force_discard(&mut self) {
+    pub(crate) fn force_discard(&self) {
         if self.mapped_len == 0 {
             return;
         }
@@ -692,7 +827,7 @@ impl Discardable {
 
     /// Discards a single backing page immediately for testing.
     #[cfg(test)]
-    pub(crate) fn force_discard_page(&mut self, page_index: usize) {
+    pub(crate) fn force_discard_page(&self, page_index: usize) {
         assert!(page_index < self.sentinels.len());
         os_force_discard_range(self.ptr, page_index * self.page_size, self.page_size);
     }
@@ -801,7 +936,7 @@ mod tests {
 
     #[test]
     fn empty_slice_does_not_map_or_panic() {
-        let mut d = Discardable::new(&[]).unwrap();
+        let d = Discardable::new(&[]).unwrap();
         assert_eq!(d.len(), 0);
         assert_eq!(d.mapped_len(), 0);
         assert_eq!(d.meta_bytes(), 0);
@@ -813,7 +948,7 @@ mod tests {
 
     #[test]
     fn one_byte_slice_roundtrip_and_discard() {
-        let mut d = Discardable::new(&[0x5a]).unwrap();
+        let d = Discardable::new(&[0x5a]).unwrap();
         assert_eq!(d.len(), 1);
         assert_eq!(d.mapped_len(), d.page_size());
         let mut dst = [0u8; 1];
@@ -826,7 +961,7 @@ mod tests {
 
     #[test]
     fn one_zero_byte_slice_survives_discard() {
-        let mut d = Discardable::new(&[0u8]).unwrap();
+        let d = Discardable::new(&[0u8]).unwrap();
         assert_eq!(d.sentinels.as_ref(), &[ZERO_PAGE_SENTINEL]);
         d.force_discard();
         let mut dst = [0xffu8; 1];
@@ -838,7 +973,7 @@ mod tests {
     fn initializer_writes_final_mapping_before_sentinel_scan() {
         let ps = runtime_page_size().unwrap();
         let mut address = 0;
-        let mut d = Discardable::new_with(ps * 2 + 1, |dst| {
+        let d = Discardable::new_with(ps * 2 + 1, |dst| {
             address = dst.as_ptr().addr();
             dst[ps - 1] = 1;
             dst[ps * 2] = 2;
@@ -869,7 +1004,7 @@ mod tests {
         data[ps * 3 - 1] = 0x22; // very last byte of page 2
         data[ps * 3 + 16] = 0x33; // very last byte of partial page 3
 
-        let mut d = Discardable::new(&data).unwrap();
+        let d = Discardable::new(&data).unwrap();
         assert_eq!(d.sentinels.len(), 4);
         assert_eq!(d.sentinels[0], 0);
         assert_eq!(d.sentinels[1], ZERO_PAGE_SENTINEL);
@@ -918,7 +1053,7 @@ mod tests {
         // alignment assumptions exist on caller input.
         for start in [1usize, 3, 7] {
             let slice = &backing[start..start + ps + 5];
-            let mut d = Discardable::new(slice).unwrap();
+            let d = Discardable::new(slice).unwrap();
             assert_eq!(d.len(), slice.len());
             let mut dst = vec![0u8; slice.len()];
             assert!(d.read_range_checked(0, &mut dst));
@@ -942,7 +1077,7 @@ mod tests {
         let mut dst = vec![0u8; len];
 
         for _ in 0..32 {
-            let mut d = Discardable::new(&data).unwrap();
+            let d = Discardable::new(&data).unwrap();
             let ptr = d.ptr;
             let mapped = d.mapped_len;
             let addr = ptr.as_ptr() as usize;
@@ -961,6 +1096,39 @@ mod tests {
                     }
                 }
                 handle.join().unwrap();
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_shared_readers_with_racing_discard() {
+        let ps = runtime_page_size().unwrap();
+        let len = ps * 16;
+        let data: Vec<u8> = (0..len).map(|i| ((i % 251) + 1) as u8).collect();
+
+        for _ in 0..16 {
+            let d = Discardable::new(&data).unwrap();
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    let d_ref = &d;
+                    let expected = &data;
+                    s.spawn(move || {
+                        let mut dst = vec![0u8; expected.len()];
+                        for _ in 0..32 {
+                            if d_ref.read_range_checked(0, &mut dst) {
+                                assert_eq!(dst, *expected);
+                            } else {
+                                break;
+                            }
+                        }
+                    });
+                }
+                let d_ref = &d;
+                s.spawn(move || {
+                    std::thread::yield_now();
+                    d_ref.force_discard();
+                });
             });
         }
     }

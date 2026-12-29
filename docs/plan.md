@@ -75,10 +75,11 @@ documented in [ideas.md](ideas.md).
   research (`docs/research/concurrent.md`), and Phase 3 plan (D17–D20). Done:
   "Document concurrent cache design, research, and Phase 3 plan"
   (I6c4144e9daee566974ac66499d786a65eb76b2b6998dc19ef51be1010d0ed40d).
-- [ ] **3.2.** Prefactor `src/sys/` for two-phase `Pinned` allocations and
+- [x] **3.2.** Prefactor `src/sys/` for two-phase `Pinned` allocations and
   `SharedStorage` concurrent reads (`&self` lock-free reads on `Madvise`,
   per-entry `Mutex` on `Mach` and `WinOffer`), reusing `Pinned` in `new_with`
-  (D17).
+  (D17). Done: "Add two-phase Pinned allocations and SharedStorage reads to
+  sys" (Ie135c50deef57284767d5b5833c5421b9a7c6cd8db585ac37f1e0fdb99d7dc10).
 - [ ] **3.3.** Add ABA-safe `Evictor::on_hit_if` in `src/evict.rs` for
   concurrent hit recording (D20).
 - [ ] **3.4.** Implement `#![forbid(unsafe_code)]` concurrent single-flight
