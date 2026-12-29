@@ -556,7 +556,6 @@ impl<K> Evictor<K> {
     /// Returns `true` if the hit was recorded (or under `Policy::NoEviction`),
     /// and `false` if the slot was removed, cleared, or recycled for a
     /// different entry.
-    #[allow(dead_code)] // Used by concurrent caches (step 3.4 / 3.6).
     pub(crate) fn on_hit_if(&mut self, handle: Handle, pred: impl FnOnce(&K) -> bool) -> bool {
         match &mut self.0 {
             EvictorInner::NoEviction => true,

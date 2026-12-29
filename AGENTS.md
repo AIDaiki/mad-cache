@@ -24,6 +24,10 @@ discardable-memory primitives on macOS and Windows. Priorities, in order:
 | `Cargo.toml`                         | Crate manifest (`mad-cache` library)              |
 | `src/lib.rs`                         | Library root                                      |
 | `src/cache.rs`                       | Safe `HashCache` and `BTreeCache` wrappers        |
+| `src/concurrent.rs`                  | Concurrent sync/async cache module root           |
+| `src/concurrent/flight.rs`           | Single-flight engine, `PinnedBuf`, `CachedSlice`  |
+| `src/concurrent/traits.rs`           | Sibling `SyncCache` and `AsyncCache` traits/views |
+| `src/concurrent/map.rs`              | Concurrent `HashCache` and `BTreeCache`           |
 | `src/typed.rs`                       | Optional typed caches for values and slice DSTs  |
 | `src/evict.rs`                       | Safe eviction policies (`NoEviction`, `Sieve`, `Lru`) |
 | `src/sys.rs`                         | Safe facade, sealed `Backend` trait, and wrappers |

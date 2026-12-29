@@ -84,11 +84,13 @@ documented in [ideas.md](ideas.md).
   concurrent hit recording (D20). Done: "Add Evictor::on_hit_if for ABA-safe
   concurrent hit tracking"
   (I45591c05cb0d5e18962449e3f3ac52851ba4bf02fbebe91ed7a9a0cd392fc0ef).
-- [ ] **3.4.** Implement `#![forbid(unsafe_code)]` concurrent single-flight
+- [x] **3.4.** Implement `#![forbid(unsafe_code)]` concurrent single-flight
   engine, `PinnedBuf` / `Allocator` / `CachedSlice` / `AccessError`, sibling
   `SyncCache` (`blocking::Cache`) and `AsyncCache` (`asynchronous::Cache`)
   traits + views, and `concurrent::{HashCache, BTreeCache}` with the core
-  3-callback and direct APIs (D18, D19, D20).
+  3-callback and direct APIs (D18, D19, D20). Done: "Add concurrent HashCache,
+  BTreeCache, and SyncCache/AsyncCache traits"
+  (Ie44e7a21cbc83a03e94d8ccdf7628455b032f2be3cbbcf7ee866f00e1355cb86).
 - [ ] **3.5.** Add simpler convenience methods (`get_or_try_insert`,
   `get_or_insert`, `get_or_try_fetch_with_buf`, `get_or_try_fetch`,
   `get_or_fetch`) built on the 3-callback core (D19, D20).

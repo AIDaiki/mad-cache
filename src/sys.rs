@@ -81,7 +81,6 @@ pub(crate) mod sealed {
 
     /// Non-discardable OS mapping owned during production and pinned reads
     /// before being sealed into [`Self::Shared`].
-    #[allow(dead_code)] // Used by the concurrent cache module (step 3.4).
     pub trait PinnedStorage: Sized + Send + Sync + fmt::Debug {
         /// Shared discardable storage produced when sealing completes.
         type Shared: SharedStorage;
@@ -111,7 +110,6 @@ pub(crate) mod sealed {
     }
 
     /// Discardable storage supporting concurrent `&self` reads.
-    #[allow(dead_code)] // Used by the concurrent cache module (step 3.4).
     pub trait SharedStorage: Sized + Send + Sync + fmt::Debug {
         /// Returns the logical byte length of the cached slice.
         fn len(&self) -> usize;
@@ -164,7 +162,6 @@ pub(crate) mod sealed {
 
         /// Converts an owned discardable buffer into its shared concurrent
         /// form.
-        #[allow(dead_code)] // Used by the concurrent cache module (step 3.4).
         fn into_shared(self) -> Self::Shared;
 
         /// Returns the logical byte length of the cached slice.

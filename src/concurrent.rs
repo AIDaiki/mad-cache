@@ -1,0 +1,878 @@
+// Copyright (C) 2026 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Multithreading- and async-aware OS-reclaimable caches.
+//!
+//! Unlike wrapping [`crate::HashCache`] or [`crate::BTreeCache`] in a `Mutex`,
+//! caches in this module hold internal metadata locks only for fast O(1) map
+//! and eviction updates. Data production, copying out of discardable memory,
+//! sentinel scanning, OS advising/unmapping, waiting, and user callbacks all
+//! run **outside** cache locks, so unrelated keys never block one another and
+//! callbacks may recursively query the same cache without deadlocking.
+//!
+//! Each cache type supports both synchronous threads and asynchronous tasks on
+//! the same instance using only `std::sync::{Mutex, Condvar}` and
+//! `std::task::Waker` (runtime-agnostic, zero extra dependencies). Two sibling
+//! traits with identical method names and mirror signatures — [`SyncCache`]
+//! (also [`blocking::Cache`]) and [`AsyncCache`] (also [`asynchronous::Cache`])
+//! — enable sync/async-generic code with `bisync2`, `async-generic`,
+//! `maybe-async`, and `maybe-async-cfg2`.
+//!
+//! # Example
+//!
+//! ```
+//! use std::io;
+//! use mad_cache::Policy;
+//! use mad_cache::concurrent::{HashCache, SyncCache};
+//!
+//! let cache = HashCache::<&str>::new(Policy::NoEviction);
+//! let sum = cache
+//!     .get_or_try_insert_with_buf(
+//!         "blob",
+//!         |alloc| {
+//!             let mut buf = alloc.alloc(16)?;
+//!             buf.fill(3);
+//!             Ok::<_, io::Error>(buf)
+//!         },
+//!         |data| Ok(data.iter().map(|&b| usize::from(b)).sum::<usize>()),
+//!         |len| Ok(vec![0u8; len]),
+//!     )
+//!     .unwrap();
+//! assert_eq!(sum, 48);
+//! ```
+
+#![forbid(unsafe_code)]
+
+mod flight;
+mod map;
+mod traits;
+
+pub use flight::{AccessError, Allocator, CachedSlice, PinnedBuf};
+pub use map::{BTreeCache, HashCache};
+pub use traits::{AsyncCache, ConcurrentCache, SyncCache, asynchronous, blocking};
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Condvar, Mutex};
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::thread;
+
+    use super::*;
+    use crate::{Limits, Policy};
+
+    /// Minimal zero-dependency single-future executor for testing `AsyncCache`
+    /// across threads without external async runtime crates.
+    struct ThreadWaker {
+        ready: Mutex<bool>,
+        cv: Condvar,
+    }
+
+    impl ThreadWaker {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                ready: Mutex::new(false),
+                cv: Condvar::new(),
+            })
+        }
+
+        fn wait(&self) {
+            let mut ready = self.ready.lock().unwrap();
+            while !*ready {
+                ready = self.cv.wait(ready).unwrap();
+            }
+            *ready = false;
+        }
+    }
+
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            let mut ready = self.ready.lock().unwrap();
+            *ready = true;
+            self.cv.notify_one();
+        }
+    }
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let tw = ThreadWaker::new();
+        let waker = Waker::from(Arc::clone(&tw));
+        let mut cx = Context::from_waker(&waker);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(val) => return val,
+                Poll::Pending => tw.wait(),
+            }
+        }
+    }
+
+    /// Counting waker that lets tests poll a future manually step-by-step and
+    /// drop it mid-flight to verify async cancellation safety.
+    struct FlagWaker(AtomicBool);
+
+    impl Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// One-shot async gate used to pause a producer at an `.await` point.
+    struct Gate {
+        state: Mutex<(bool, Option<Waker>)>,
+    }
+
+    impl Gate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new((false, None)),
+            })
+        }
+
+        fn open(&self) {
+            let waker = {
+                let mut g = self.state.lock().unwrap();
+                g.0 = true;
+                g.1.take()
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
+        }
+
+        fn wait(self: &Arc<Self>) -> GateWait {
+            GateWait(Arc::clone(self))
+        }
+    }
+
+    struct GateWait(Arc<Gate>);
+
+    impl Future for GateWait {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            let mut g = self.0.state.lock().unwrap();
+            if g.0 {
+                Poll::Ready(())
+            } else {
+                g.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+
+    fn assert_send_future<F: Future + Send>(f: F) -> F {
+        f
+    }
+
+    #[test]
+    fn single_flight_coalesces_waiters_and_skips_alloc_buf_until_sealed() {
+        let cache = Arc::new(HashCache::<&str>::new(Policy::NoEviction));
+        let produced = Arc::new(AtomicUsize::new(0));
+        let alloc_calls = Arc::new(AtomicUsize::new(0));
+        let pinned_hits = Arc::new(AtomicUsize::new(0));
+        let prod_started = Arc::new(Barrier::new(2));
+        let release_prod = Arc::new(Barrier::new(2));
+        let all_consuming = Arc::new(Barrier::new(4));
+
+        thread::scope(|s| {
+            // Producer thread pauses mid-production so 3 waiters pile up.
+            let c0 = Arc::clone(&cache);
+            let p0 = Arc::clone(&produced);
+            let a0 = Arc::clone(&alloc_calls);
+            let ph0 = Arc::clone(&pinned_hits);
+            let ps0 = Arc::clone(&prod_started);
+            let rp0 = Arc::clone(&release_prod);
+            let ac0 = Arc::clone(&all_consuming);
+            s.spawn(move || {
+                let res = c0.blocking().get_or_try_insert_with_buf(
+                    "chunk",
+                    |alloc| {
+                        p0.fetch_add(1, Ordering::SeqCst);
+                        ps0.wait();
+                        rp0.wait();
+                        let mut buf = alloc.alloc(8192)?;
+                        buf.fill(0x5a);
+                        Ok::<_, io::Error>(buf)
+                    },
+                    |data| {
+                        assert!(data.is_pinned());
+                        ph0.fetch_add(1, Ordering::SeqCst);
+                        ac0.wait();
+                        Ok(data.len())
+                    },
+                    |len| {
+                        a0.fetch_add(1, Ordering::SeqCst);
+                        Ok(vec![0u8; len])
+                    },
+                );
+                assert_eq!(res.unwrap(), 8192);
+            });
+
+            // Wait until the producer holds the Active slot, then spawn 3
+            // waiters and release the producer.
+            prod_started.wait();
+            let mut handles = Vec::new();
+            for _ in 0..3 {
+                let c = Arc::clone(&cache);
+                let p = Arc::clone(&produced);
+                let a = Arc::clone(&alloc_calls);
+                let ph = Arc::clone(&pinned_hits);
+                let ac = Arc::clone(&all_consuming);
+                handles.push(s.spawn(move || {
+                    let res = c.blocking().get_or_try_insert_with_buf(
+                        "chunk",
+                        |_| {
+                            p.fetch_add(1, Ordering::SeqCst);
+                            unreachable!("waiter must not produce");
+                        },
+                        |data| {
+                            assert!(data.is_pinned());
+                            assert!(data.iter().all(|&b| b == 0x5a));
+                            ph.fetch_add(1, Ordering::SeqCst);
+                            ac.wait();
+                            Ok::<_, io::Error>(data[0])
+                        },
+                        |len| {
+                            a.fetch_add(1, Ordering::SeqCst);
+                            Ok(vec![0u8; len])
+                        },
+                    );
+                    assert_eq!(res.unwrap(), 0x5a);
+                }));
+            }
+            // Wait until all 3 waiters have queued alongside the producer.
+            while cache.active_holders("chunk") < 4 {
+                thread::yield_now();
+            }
+            release_prod.wait();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+
+        assert_eq!(produced.load(Ordering::SeqCst), 1);
+        assert_eq!(pinned_hits.load(Ordering::SeqCst), 4);
+        assert_eq!(alloc_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key(&"chunk"));
+        cache.check_invariants();
+
+        // Subsequent hit reads from discardable memory via the 3rd callback.
+        let mut scratch = vec![0u8; 8192];
+        let mut used_copied = false;
+        let len = cache
+            .blocking()
+            .get_or_try_insert_with_buf(
+                "chunk",
+                |_| unreachable!("already cached"),
+                |data| {
+                    assert!(!data.is_pinned());
+                    assert!(data.iter().all(|&b| b == 0x5a));
+                    used_copied = true;
+                    Ok::<_, io::Error>(data.len())
+                },
+                |needed| {
+                    alloc_calls.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(needed, 8192);
+                    Ok(&mut scratch[..])
+                },
+            )
+            .unwrap();
+        assert_eq!(len, 8192);
+        assert!(used_copied);
+        assert_eq!(alloc_calls.load(Ordering::SeqCst), 1);
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn buffer_too_small_and_os_reclamation_fallback() {
+        let cache = HashCache::<&str>::new(Policy::NoEviction);
+        assert!(cache.insert("k", b"hello world").unwrap());
+
+        // Short buffer returns BufferTooSmall without panicking or removing.
+        let err = cache
+            .blocking()
+            .get_or_try_insert_with_buf(
+                "k",
+                |_| unreachable!("already cached"),
+                |_| -> io::Result<()> { unreachable!("must not run on short buffer") },
+                |_| Ok::<_, io::Error>([0u8; 4]),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AccessError::BufferTooSmall {
+                needed: 11,
+                actual: 4
+            }
+        ));
+        assert!(cache.contains_key("k"));
+
+        // Forced OS reclamation falls back to producing fresh data.
+        assert!(cache.force_discard("k"));
+        let mut alloc_count = 0usize;
+        let out = cache
+            .blocking()
+            .get_or_try_insert_with_buf(
+                "k",
+                |alloc| alloc.from_slice(b"regenerated"),
+                |data| {
+                    assert!(data.is_pinned());
+                    Ok::<_, io::Error>(data.to_vec())
+                },
+                |len| {
+                    alloc_count += 1;
+                    Ok(vec![0u8; len])
+                },
+            )
+            .unwrap();
+        assert_eq!(out, b"regenerated");
+        assert_eq!(alloc_count, 1);
+        assert_eq!(
+            cache.blocking().get(&"k").as_deref(),
+            Some(b"regenerated".as_slice())
+        );
+
+        // Post-reclaim race where a concurrent insert installs a larger entry
+        // after `alloc_buf` already returned a smaller buffer: falls back
+        // directly to `produce` -> `use_data` on non-discardable memory
+        // without returning `BufferTooSmall` or clobbering the racing entry.
+        assert!(cache.insert("grow", b"tiny").unwrap());
+        assert!(cache.force_discard("grow"));
+        let mut alloc_calls = 0usize;
+        let out = cache
+            .blocking()
+            .get_or_try_insert_with_buf(
+                "grow",
+                |alloc| alloc.from_slice(b"local-pinned-fallback"),
+                |data| {
+                    assert!(data.is_pinned());
+                    Ok::<_, io::Error>(data.to_vec())
+                },
+                |len| {
+                    alloc_calls += 1;
+                    assert_eq!(len, 4);
+                    // Simulate a racing writer installing a larger entry while
+                    // we hold the old reclaimed entry handle.
+                    assert!(cache.insert("grow", b"much-larger-racing-entry").unwrap());
+                    Ok(vec![0u8; len])
+                },
+            )
+            .unwrap();
+        assert_eq!(out, b"local-pinned-fallback");
+        assert_eq!(alloc_calls, 1);
+        assert_eq!(
+            cache.blocking().get(&"grow").as_deref(),
+            Some(b"much-larger-racing-entry".as_slice())
+        );
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn recursive_callbacks_do_not_deadlock() {
+        // Models nested extraction: file -> cab -> floppy, plus recursive
+        // lookup inside `use_data` (including re-reading the same key!).
+        let cache = BTreeCache::<String>::new(Policy::Sieve(Limits::entries(16)));
+
+        let result = cache
+            .blocking()
+            .get_or_try_insert_with_buf(
+                "file.dll".to_string(),
+                |alloc| {
+                    let cab_bytes = cache
+                        .blocking()
+                        .get_or_try_insert_with_buf(
+                            "win95.cab".to_string(),
+                            |alloc| {
+                                let floppy = cache
+                                    .blocking()
+                                    .get_or_try_insert_with_buf(
+                                        "disk1.7z".to_string(),
+                                        |alloc| alloc.from_slice(b"FLOPPY:CAB:FILE"),
+                                        |data| Ok::<_, io::Error>(data.to_vec()),
+                                        |len| Ok(vec![0u8; len]),
+                                    )
+                                    .map_err(|e| e.into_callback().unwrap())?;
+                                alloc.from_slice(&floppy[7..])
+                            },
+                            |data| {
+                                // Re-enter cache for the SAME key while still
+                                // in `Consuming` state!
+                                let nested = cache
+                                    .blocking()
+                                    .get_or_try_insert_with_buf(
+                                        "win95.cab".to_string(),
+                                        |_| unreachable!("already pinned"),
+                                        |inner| {
+                                            assert!(inner.is_pinned());
+                                            Ok::<_, io::Error>(inner.to_vec())
+                                        },
+                                        |_| -> io::Result<Vec<u8>> {
+                                            unreachable!("pinned skips alloc_buf")
+                                        },
+                                    )
+                                    .map_err(|e| e.into_callback().unwrap())?;
+                                assert_eq!(&*data, nested.as_slice());
+                                Ok::<_, io::Error>(data.to_vec())
+                            },
+                            |len| Ok(vec![0u8; len]),
+                        )
+                        .map_err(|e| e.into_callback().unwrap())?;
+                    alloc.from_slice(&cab_bytes[4..])
+                },
+                |data| Ok::<_, io::Error>(data.to_vec()),
+                |len| Ok(vec![0u8; len]),
+            )
+            .unwrap();
+
+        assert_eq!(result, b"FILE");
+        assert_eq!(cache.len(), 3);
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn producer_error_and_panic_wake_waiters_cleanly() {
+        let cache = Arc::new(HashCache::<u32>::new(Policy::NoEviction));
+
+        // 1. Producer returns Err -> waiter takes over and succeeds.
+        let started = Arc::new(Barrier::new(2));
+        let go = Arc::new(Barrier::new(2));
+        thread::scope(|s| {
+            let c1 = Arc::clone(&cache);
+            let st1 = Arc::clone(&started);
+            let go1 = Arc::clone(&go);
+            s.spawn(move || {
+                let err = c1
+                    .blocking()
+                    .get_or_try_insert_with_buf(
+                        1,
+                        |_| {
+                            st1.wait();
+                            go1.wait();
+                            Err::<PinnedBuf, _>(io::Error::other("network down"))
+                        },
+                        |_| -> io::Result<()> { unreachable!() },
+                        |len| Ok(vec![0u8; len]),
+                    )
+                    .unwrap_err();
+                assert!(matches!(err, AccessError::Callback(_)));
+            });
+
+            started.wait();
+            let c2 = Arc::clone(&cache);
+            let h2 = s.spawn(move || {
+                c2.blocking()
+                    .get_or_try_insert_with_buf(
+                        1,
+                        |alloc| alloc.from_slice(b"fallback"),
+                        |data| Ok::<_, io::Error>(data.to_vec()),
+                        |len| Ok(vec![0u8; len]),
+                    )
+                    .unwrap()
+            });
+            while cache.active_holders(&1) < 2 {
+                thread::yield_now();
+            }
+            go.wait();
+            assert_eq!(h2.join().unwrap(), b"fallback");
+        });
+
+        // 2. Producer panics -> waiter still recovers cleanly.
+        let started = Arc::new(Barrier::new(2));
+        let go = Arc::new(Barrier::new(2));
+        thread::scope(|s| {
+            let c1 = Arc::clone(&cache);
+            let st1 = Arc::clone(&started);
+            let go1 = Arc::clone(&go);
+            let h1 = s.spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = c1.blocking().get_or_try_insert_with_buf(
+                        2,
+                        |_| {
+                            st1.wait();
+                            go1.wait();
+                            panic!("boom");
+                        },
+                        |_| Ok::<_, io::Error>(()),
+                        |len| Ok(vec![0u8; len]),
+                    );
+                }))
+            });
+
+            started.wait();
+            let c2 = Arc::clone(&cache);
+            let h2 = s.spawn(move || {
+                c2.blocking()
+                    .get_or_try_insert_with_buf(
+                        2,
+                        |alloc| alloc.from_slice(b"recovered"),
+                        |data| Ok::<_, io::Error>(data.to_vec()),
+                        |len| Ok(vec![0u8; len]),
+                    )
+                    .unwrap()
+            });
+            while cache.active_holders(&2) < 2 {
+                thread::yield_now();
+            }
+            go.wait();
+            assert!(h1.join().unwrap().is_err());
+            assert_eq!(h2.join().unwrap(), b"recovered");
+        });
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn mixed_sync_and_async_interop_on_same_cache() {
+        let cache = Arc::new(HashCache::<&str>::new(Policy::Lru(Limits::entries(8))));
+
+        // Case 1: Async producer wakes a blocking sync waiter.
+        let gate = Gate::new();
+        let prod_entered = Arc::new(Barrier::new(2));
+        thread::scope(|s| {
+            let c_async = Arc::clone(&cache);
+            let g_async = Arc::clone(&gate);
+            let pe = Arc::clone(&prod_entered);
+            let h_async = s.spawn(move || {
+                block_on(assert_send_future(
+                    c_async.asynchronous().get_or_try_insert_with_buf(
+                        "floppy",
+                        move |alloc| async move {
+                            pe.wait();
+                            g_async.wait().await;
+                            alloc.from_slice(b"async-downloaded-floppy")
+                        },
+                        |data| async move { Ok::<_, io::Error>(data.len()) },
+                        |len| async move { Ok(vec![0u8; len]) },
+                    ),
+                ))
+                .unwrap()
+            });
+
+            prod_entered.wait();
+            let c_sync = Arc::clone(&cache);
+            let h_sync = s.spawn(move || {
+                c_sync
+                    .blocking()
+                    .get_or_try_insert_with_buf(
+                        "floppy",
+                        |_| unreachable!("async task produces"),
+                        |data| {
+                            assert!(data.is_pinned());
+                            Ok::<_, io::Error>(data.to_vec())
+                        },
+                        |_| -> io::Result<Vec<u8>> { unreachable!("pinned avoids alloc_buf") },
+                    )
+                    .unwrap()
+            });
+
+            while cache.active_holders("floppy") < 2 {
+                thread::yield_now();
+            }
+            gate.open();
+            assert_eq!(h_async.join().unwrap(), b"async-downloaded-floppy".len());
+            assert_eq!(h_sync.join().unwrap(), b"async-downloaded-floppy");
+        });
+
+        // Case 2: Sync producer wakes an async waiter.
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        thread::scope(|s| {
+            let c_sync = Arc::clone(&cache);
+            let st = Arc::clone(&started);
+            let rel = Arc::clone(&release);
+            let h_sync = s.spawn(move || {
+                c_sync
+                    .blocking()
+                    .get_or_try_insert_with_buf(
+                        "cab",
+                        |alloc| {
+                            st.wait();
+                            rel.wait();
+                            alloc.from_slice(b"sync-unpacked-cab")
+                        },
+                        |data| Ok::<_, io::Error>(data.len()),
+                        |len| Ok(vec![0u8; len]),
+                    )
+                    .unwrap()
+            });
+
+            started.wait();
+            let c_async = Arc::clone(&cache);
+            let h_async = s.spawn(move || {
+                block_on(assert_send_future(
+                    c_async.asynchronous().get_or_try_insert_with_buf(
+                        "cab",
+                        |_| async move { unreachable!("sync thread produces") },
+                        |data| async move {
+                            assert!(data.is_pinned());
+                            Ok::<_, io::Error>(data.to_vec())
+                        },
+                        |_| async move {
+                            if true {
+                                unreachable!("pinned avoids alloc_buf");
+                            }
+                            Ok::<Vec<u8>, io::Error>(Vec::new())
+                        },
+                    ),
+                ))
+                .unwrap()
+            });
+
+            while cache.active_holders("cab") < 2 {
+                thread::yield_now();
+            }
+            release.wait();
+            assert_eq!(h_sync.join().unwrap(), b"sync-unpacked-cab".len());
+            assert_eq!(h_async.join().unwrap(), b"sync-unpacked-cab");
+        });
+
+        // Direct async reads hit sealed entries.
+        assert_eq!(
+            block_on(cache.asynchronous().get(&"floppy")).as_deref(),
+            Some(b"async-downloaded-floppy".as_slice())
+        );
+        assert_eq!(
+            block_on(cache.asynchronous().get_range(&"cab", 5..13)),
+            Ok(Some(b"unpacked".to_vec()))
+        );
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn async_cancellation_of_producer_and_waiter_never_hangs_or_leaks() {
+        let cache = Arc::new(HashCache::<&str>::new(Policy::NoEviction));
+
+        let async_cache = cache.asynchronous();
+
+        // 1. Cancelled async producer detaches slot and wakes waiting task.
+        let gate = Gate::new();
+        let mut prod_fut = Box::pin(async_cache.get_or_try_insert_with_buf(
+            "cancel-prod",
+            {
+                let g = Arc::clone(&gate);
+                move |alloc| async move {
+                    g.wait().await;
+                    alloc.from_slice(b"never")
+                }
+            },
+            |data| async move { Ok::<_, io::Error>(data.to_vec()) },
+            |len| async move { Ok(vec![0u8; len]) },
+        ));
+        let w1 = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker1 = Waker::from(Arc::clone(&w1));
+        assert!(matches!(
+            prod_fut.as_mut().poll(&mut Context::from_waker(&waker1)),
+            Poll::Pending
+        ));
+
+        let mut wait_fut = std::pin::pin!(async_cache.get_or_try_insert_with_buf(
+            "cancel-prod",
+            |alloc| async move { alloc.from_slice(b"after-cancel") },
+            |data| async move { Ok::<_, io::Error>(data.to_vec()) },
+            |len| async move { Ok(vec![0u8; len]) },
+        ));
+        let w2 = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker2 = Waker::from(Arc::clone(&w2));
+        assert!(matches!(
+            wait_fut.as_mut().poll(&mut Context::from_waker(&waker2)),
+            Poll::Pending
+        ));
+
+        // Cancel producer before gate opens -> waiter's waker fires and waiter
+        // completes by producing itself!
+        drop(prod_fut);
+        assert!(w2.0.load(Ordering::SeqCst));
+        let res = match wait_fut.as_mut().poll(&mut Context::from_waker(&waker2)) {
+            Poll::Ready(r) => r.unwrap(),
+            Poll::Pending => panic!("waiter should complete after producer cancellation"),
+        };
+        assert_eq!(res, b"after-cancel");
+        assert!(cache.contains_key(&"cancel-prod"));
+
+        // 2. Cancelled async waiter AFTER producer completes into Consuming
+        // still releases its holder claim and seals the entry!
+        let gate2 = Gate::new();
+        let mut prod2 = std::pin::pin!(async_cache.get_or_try_insert_with_buf(
+            "cancel-waiter",
+            {
+                let g = Arc::clone(&gate2);
+                move |alloc| async move {
+                    g.wait().await;
+                    alloc.from_slice(b"sealed-despite-cancel")
+                }
+            },
+            |data| async move { Ok::<_, io::Error>(data.to_vec()) },
+            |len| async move { Ok(vec![0u8; len]) },
+        ));
+        let wp = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker_p = Waker::from(Arc::clone(&wp));
+        assert!(matches!(
+            prod2.as_mut().poll(&mut Context::from_waker(&waker_p)),
+            Poll::Pending
+        ));
+
+        let mut waiter2 = Box::pin(async_cache.get_or_try_insert_with_buf(
+            "cancel-waiter",
+            |_| async move { unreachable!() },
+            |data| async move { Ok::<_, io::Error>(data.to_vec()) },
+            |len| async move { Ok(vec![0u8; len]) },
+        ));
+        let ww = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker_w = Waker::from(Arc::clone(&ww));
+        assert!(matches!(
+            waiter2.as_mut().poll(&mut Context::from_waker(&waker_w)),
+            Poll::Pending
+        ));
+
+        // Open gate and drive producer to completion. Entry stays in Consuming
+        // because waiter2 still holds a claim.
+        gate2.open();
+        let p_out = match prod2.as_mut().poll(&mut Context::from_waker(&waker_p)) {
+            Poll::Ready(r) => r.unwrap(),
+            Poll::Pending => panic!("producer should complete"),
+        };
+        assert_eq!(p_out, b"sealed-despite-cancel");
+        assert!(!cache.contains_key(&"cancel-waiter"));
+        assert!(ww.0.load(Ordering::SeqCst));
+
+        // Drop waiter2 WITHOUT polling it again -> Drop triggers sealing!
+        drop(waiter2);
+        assert!(cache.contains_key(&"cancel-waiter"));
+        assert_eq!(
+            cache.blocking().get(&"cancel-waiter").as_deref(),
+            Some(b"sealed-despite-cancel".as_slice())
+        );
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn oversized_entries_still_deliver_data_without_evicting_neighbors() {
+        let ps = <crate::DefaultBackend as crate::sys::sealed::Storage>::mapped_len_for(1).unwrap();
+        let cache = BTreeCache::<u32>::new(Policy::Lru(Limits::bytes(ps)));
+        assert!(cache.insert(1, &[1u8; 32]).unwrap());
+
+        let oversized = vec![9u8; ps + 1];
+        let sum = cache
+            .blocking()
+            .get_or_try_insert_with_buf(
+                2,
+                |alloc| alloc.from_slice(&oversized),
+                |data| {
+                    assert!(data.is_pinned());
+                    Ok::<_, io::Error>(data.len())
+                },
+                |len| Ok(vec![0u8; len]),
+            )
+            .unwrap();
+        assert_eq!(sum, ps + 1);
+        // Oversized entry was not retained, and existing entry 1 survived.
+        assert!(!cache.contains_key(&2));
+        assert!(cache.contains_key(&1));
+        assert_eq!(cache.blocking().get(&1).as_deref(), Some(&[1u8; 32][..]));
+        // Forced OS reclamation on BTreeCache lazily removes the dead entry.
+        assert!(cache.force_discard(&1));
+        assert_eq!(cache.blocking().get(&1), None);
+        assert!(cache.is_empty());
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn direct_reads_writes_and_sibling_trait_generics() {
+        // Demonstrates identical generic code across `blocking::Cache` and
+        // `asynchronous::Cache` (the pattern used by bisync2 / maybe-async).
+        fn load_sync<C: blocking::Cache<String>>(cache: &C, key: String) -> Vec<u8> {
+            cache
+                .get_or_try_insert_with_buf(
+                    key,
+                    |alloc| alloc.from_slice(b"mirror-api"),
+                    |data| Ok::<_, io::Error>(data.to_vec()),
+                    |len| Ok(vec![0u8; len]),
+                )
+                .unwrap()
+        }
+
+        async fn load_async<C: asynchronous::Cache<String>>(cache: &C, key: String) -> Vec<u8> {
+            cache
+                .get_or_try_insert_with_buf(
+                    key,
+                    |alloc| async move { alloc.from_slice(b"mirror-api") },
+                    |data| async move { Ok::<_, io::Error>(data.to_vec()) },
+                    |len| async move { Ok(vec![0u8; len]) },
+                )
+                .await
+                .unwrap()
+        }
+
+        let h = Arc::new(HashCache::<String>::new(Policy::Sieve(Limits::entries(4))));
+        assert_eq!(load_sync(&h, "k1".into()), b"mirror-api");
+        assert_eq!(block_on(load_async(&h, "k1".into())), b"mirror-api");
+        assert_eq!(load_sync(&h.blocking(), "k2".into()), b"mirror-api");
+        assert_eq!(
+            block_on(load_async(&h.asynchronous(), "k2".into())),
+            b"mirror-api"
+        );
+
+        let mut buf = Vec::new();
+        assert!(h.blocking().get_into(&"k1".into(), &mut buf));
+        assert_eq!(buf, b"mirror-api");
+        assert!(block_on(h.asynchronous().get_into(&"k2".into(), &mut buf)));
+        assert_eq!(buf, b"mirror-api");
+
+        let mut sub = [0u8; 6];
+        assert_eq!(
+            h.blocking().get_range_into(&"k1".into(), 0, &mut sub),
+            Ok(true)
+        );
+        assert_eq!(&sub, b"mirror");
+        assert_eq!(
+            block_on(
+                h.asynchronous()
+                    .get_range_into(&"k1".into(), 7, &mut sub[..3])
+            ),
+            Ok(true)
+        );
+        assert_eq!(&sub[..3], b"api");
+
+        assert!(
+            h.blocking()
+                .try_insert_with("k3".into(), |alloc| alloc.from_slice(b"via-sync"))
+                .unwrap()
+        );
+        assert!(
+            block_on(
+                h.asynchronous()
+                    .try_insert_with("k4".into(), |alloc| async move {
+                        alloc.from_slice(b"via-async")
+                    })
+            )
+            .unwrap()
+        );
+        assert_eq!(h.len(), 4);
+        assert!(h.remove(&"k1".to_string()));
+        assert_eq!(h.len(), 3);
+        h.clear();
+        assert!(h.is_empty());
+        h.check_invariants();
+    }
+}
