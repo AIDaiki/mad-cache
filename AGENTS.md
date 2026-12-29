@@ -36,6 +36,7 @@ discardable-memory primitives on macOS and Windows. Priorities, in order:
 | `src/sys/mach.rs`                    | macOS Mach `mach_vm_purgable_control` backend     |
 | `src/sys/win_offer.rs`               | Windows `OfferVirtualMemory` / `ReclaimVirtualMemory` |
 | `examples/bench_backends.rs`         | Cross-backend throughput/latency benchmark        |
+| `examples/recursive_archive.rs`      | Mixed sync+async recursive archive cache example  |
 | `examples/stress_256gib.rs`          | 256 GiB oversubscription stress test              |
 | `docs/ideas.md`                      | Design decisions, open questions, and ideas       |
 | `docs/plan.md`                       | Ordered development plan                          |
@@ -79,8 +80,9 @@ Keep this table up to date when adding files or modules.
 * Use newer stable features when they help. Don't rewrite code just to lower
   the MSRV or aim to support compilers more than a year old.
 * Use the latest versions of dependencies, and keep the list of dependencies
-  as short as possible. Target-gate OS bindings and keep `zerocopy` optional
-  for library users. The `typed` API must not expose discardable references.
+  as short as possible. Target-gate OS bindings and keep `zerocopy` and
+  `dashmap` optional for library users. The `typed` API must not expose
+  discardable references.
 
 ## Checks
 

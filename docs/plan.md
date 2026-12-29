@@ -100,8 +100,10 @@ documented in [ideas.md](ideas.md).
   with lock-free `Policy::NoEviction` and strict lock-hierarchy eviction
   (D18, D20). Done: "Add optional DashMap-backed concurrent::DashCache"
   (Ie95d84976d1e43d9e49dfc32455d9861d303e9222aee4f12e4cb29bb9b9ed7dd).
-- [ ] **3.7.** Add mixed sync+async recursive archive extraction example and
-  update `README.md`, `CHANGELOG.md`, and `AGENTS.md`.
+- [x] **3.7.** Add mixed sync+async recursive archive extraction example and
+  update `README.md`, `CHANGELOG.md`, and `AGENTS.md`. Done: "Add recursive
+  sync+async archive example and document concurrent caches"
+  (I430c9cf3b8af673b7fe75d57f5574866ea3b3f098d629f63f74b1d5b5f5b1d3f).
 
 ## Revisions
 
