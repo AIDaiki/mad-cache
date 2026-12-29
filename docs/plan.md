@@ -91,9 +91,11 @@ documented in [ideas.md](ideas.md).
   3-callback and direct APIs (D18, D19, D20). Done: "Add concurrent HashCache,
   BTreeCache, and SyncCache/AsyncCache traits"
   (Ie44e7a21cbc83a03e94d8ccdf7628455b032f2be3cbbcf7ee866f00e1355cb86).
-- [ ] **3.5.** Add simpler convenience methods (`get_or_try_insert`,
+- [x] **3.5.** Add simpler convenience methods (`get_or_try_insert`,
   `get_or_insert`, `get_or_try_fetch_with_buf`, `get_or_try_fetch`,
-  `get_or_fetch`) built on the 3-callback core (D19, D20).
+  `get_or_fetch`) built on the 3-callback core (D19, D20). Done: "Add simpler
+  convenience methods built on the three-callback cache core"
+  (I94acd27725a53477ccdd9cf2008945bc195240530870a48fc8011aff4ea941e5).
 - [ ] **3.6.** Add optional `dashmap` feature providing `concurrent::DashCache`
   with lock-free `Policy::NoEviction` and strict lock-hierarchy eviction
   (D18, D20).

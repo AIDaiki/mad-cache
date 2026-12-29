@@ -131,6 +131,74 @@ pub trait SyncCache<K>: ConcurrentCache<K> {
         A: FnOnce(usize) -> Result<Buf, E>,
         Buf: AsRef<[u8]> + AsMut<[u8]>;
 
+    /// Two-callback fallible access built on [`Self::get_or_try_insert_with_buf`],
+    /// using a newly allocated `Vec<u8>` only when reading from already-sealed
+    /// OS-discardable memory.
+    fn get_or_try_insert<P, U, R, E>(&self, key: K, produce: P, use_data: U) -> Result<R, E>
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> Result<PinnedBuf<Self::Backend>, E>,
+        U: FnOnce(CachedSlice<Vec<u8>, Self::Backend>) -> Result<R, E>,
+    {
+        match self.get_or_try_insert_with_buf(key, produce, use_data, |len| Ok(vec![0u8; len])) {
+            Ok(val) => Ok(val),
+            Err(AccessError::Callback(err)) => Err(err),
+            Err(AccessError::BufferTooSmall { .. }) => {
+                unreachable!("vec![0u8; len] always has length `len`")
+            }
+        }
+    }
+
+    /// Two-callback access with an `io::Result` producer and an infallible
+    /// consumer, using a default `Vec<u8>` copy buffer on discardable hits.
+    fn get_or_insert<P, U, R>(&self, key: K, produce: P, use_data: U) -> io::Result<R>
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> io::Result<PinnedBuf<Self::Backend>>,
+        U: FnOnce(CachedSlice<Vec<u8>, Self::Backend>) -> R,
+    {
+        self.get_or_try_insert(key, produce, |data| Ok(use_data(data)))
+    }
+
+    /// Two-callback access (`produce` + `alloc_buf`) returning the verified
+    /// [`CachedSlice`] handle directly without a consumer callback.
+    ///
+    /// Keeping a pinned [`CachedSlice`] alive keeps the underlying OS mapping
+    /// non-discardable until the last pinned handle is dropped.
+    fn get_or_try_fetch_with_buf<P, A, Buf, E>(
+        &self,
+        key: K,
+        produce: P,
+        alloc_buf: A,
+    ) -> Result<CachedSlice<Buf, Self::Backend>, AccessError<E>>
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> Result<PinnedBuf<Self::Backend>, E>,
+        A: FnOnce(usize) -> Result<Buf, E>,
+        Buf: AsRef<[u8]> + AsMut<[u8]>,
+    {
+        self.get_or_try_insert_with_buf(key, produce, Ok, alloc_buf)
+    }
+
+    /// One-callback fallible access returning a verified [`CachedSlice`]
+    /// (zero-copy pinned lease on miss/waiter paths, `Vec<u8>` copy on
+    /// already-discardable hits).
+    fn get_or_try_fetch<P, E>(
+        &self,
+        key: K,
+        produce: P,
+    ) -> Result<CachedSlice<Vec<u8>, Self::Backend>, E>
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> Result<PinnedBuf<Self::Backend>, E>,
+    {
+        self.get_or_try_insert(key, produce, Ok)
+    }
+
+    /// One-callback `io::Result` access returning a verified [`CachedSlice`].
+    fn get_or_fetch<P>(&self, key: K, produce: P) -> io::Result<CachedSlice<Vec<u8>, Self::Backend>>
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> io::Result<PinnedBuf<Self::Backend>>,
+    {
+        self.get_or_try_fetch(key, produce)
+    }
+
     /// Copies the entire cached slice for `key` into a newly allocated
     /// `Vec<u8>`.
     fn get(&self, key: &K) -> Option<Vec<u8>>;
@@ -196,6 +264,108 @@ pub trait AsyncCache<K>: ConcurrentCache<K> {
         Buf: AsRef<[u8]> + AsMut<[u8]> + Send,
         R: Send,
         E: Send;
+
+    /// Asynchronous sibling of [`SyncCache::get_or_try_insert`].
+    fn get_or_try_insert<P, PFut, U, UFut, R, E>(
+        &self,
+        key: K,
+        produce: P,
+        use_data: U,
+    ) -> impl Future<Output = Result<R, E>> + Send
+    where
+        K: Send,
+        P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+        PFut: Future<Output = Result<PinnedBuf<Self::Backend>, E>> + Send,
+        U: FnOnce(CachedSlice<Vec<u8>, Self::Backend>) -> UFut + Send,
+        UFut: Future<Output = Result<R, E>> + Send,
+        R: Send,
+        E: Send,
+    {
+        async move {
+            match self
+                .get_or_try_insert_with_buf(key, produce, use_data, |len| async move {
+                    Ok(vec![0u8; len])
+                })
+                .await
+            {
+                Ok(val) => Ok(val),
+                Err(AccessError::Callback(err)) => Err(err),
+                Err(AccessError::BufferTooSmall { .. }) => {
+                    unreachable!("vec![0u8; len] always has length `len`")
+                }
+            }
+        }
+    }
+
+    /// Asynchronous sibling of [`SyncCache::get_or_insert`].
+    fn get_or_insert<P, PFut, U, UFut, R>(
+        &self,
+        key: K,
+        produce: P,
+        use_data: U,
+    ) -> impl Future<Output = io::Result<R>> + Send
+    where
+        K: Send,
+        P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+        PFut: Future<Output = io::Result<PinnedBuf<Self::Backend>>> + Send,
+        U: FnOnce(CachedSlice<Vec<u8>, Self::Backend>) -> UFut + Send,
+        UFut: Future<Output = R> + Send,
+        R: Send,
+    {
+        self.get_or_try_insert(key, produce, |data| async move { Ok(use_data(data).await) })
+    }
+
+    /// Asynchronous sibling of [`SyncCache::get_or_try_fetch_with_buf`].
+    fn get_or_try_fetch_with_buf<P, PFut, A, AFut, Buf, E>(
+        &self,
+        key: K,
+        produce: P,
+        alloc_buf: A,
+    ) -> impl Future<Output = Result<CachedSlice<Buf, Self::Backend>, AccessError<E>>> + Send
+    where
+        K: Send,
+        P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+        PFut: Future<Output = Result<PinnedBuf<Self::Backend>, E>> + Send,
+        A: FnOnce(usize) -> AFut + Send,
+        AFut: Future<Output = Result<Buf, E>> + Send,
+        Buf: AsRef<[u8]> + AsMut<[u8]> + Send,
+        E: Send,
+    {
+        self.get_or_try_insert_with_buf(key, produce, |data| async move { Ok(data) }, alloc_buf)
+    }
+
+    /// Asynchronous sibling of [`SyncCache::get_or_try_fetch`].
+    ///
+    /// The returned [`CachedSlice`] is `Send + Sync + 'static`, so async tasks
+    /// can move it directly onto a blocking thread pool (for example
+    /// `tokio::task::spawn_blocking`) with zero extra copies.
+    fn get_or_try_fetch<P, PFut, E>(
+        &self,
+        key: K,
+        produce: P,
+    ) -> impl Future<Output = Result<CachedSlice<Vec<u8>, Self::Backend>, E>> + Send
+    where
+        K: Send,
+        P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+        PFut: Future<Output = Result<PinnedBuf<Self::Backend>, E>> + Send,
+        E: Send,
+    {
+        self.get_or_try_insert(key, produce, |data| async move { Ok(data) })
+    }
+
+    /// Asynchronous sibling of [`SyncCache::get_or_fetch`].
+    fn get_or_fetch<P, PFut>(
+        &self,
+        key: K,
+        produce: P,
+    ) -> impl Future<Output = io::Result<CachedSlice<Vec<u8>, Self::Backend>>> + Send
+    where
+        K: Send,
+        P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+        PFut: Future<Output = io::Result<PinnedBuf<Self::Backend>>> + Send,
+    {
+        self.get_or_try_fetch(key, produce)
+    }
 
     /// Asynchronous sibling of [`SyncCache::get`].
     fn get(&self, key: &K) -> impl Future<Output = Option<Vec<u8>>> + Send;

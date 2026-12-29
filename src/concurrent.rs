@@ -875,4 +875,109 @@ mod tests {
         assert!(h.is_empty());
         h.check_invariants();
     }
+
+    #[test]
+    fn convenience_methods_cover_sync_async_fetch_and_buffer_recovery() {
+        let cache = Arc::new(HashCache::<&str>::new(Policy::NoEviction));
+
+        // 1. `get_or_try_insert` (sync + async)
+        let n = cache
+            .blocking()
+            .get_or_try_insert(
+                "try_ins",
+                |alloc| alloc.from_slice(b"hello"),
+                |data| {
+                    assert!(data.is_pinned());
+                    Ok::<_, io::Error>(data.len())
+                },
+            )
+            .unwrap();
+        assert_eq!(n, 5);
+        let bytes = block_on(assert_send_future(cache.asynchronous().get_or_try_insert(
+            "try_ins",
+            |_| async move { unreachable!("already sealed") },
+            |data| async move {
+                assert!(!data.is_pinned());
+                Ok::<_, io::Error>(data.to_vec())
+            },
+        )))
+        .unwrap();
+        assert_eq!(bytes, b"hello");
+
+        // 2. `get_or_insert` (infallible consumer, sync + async)
+        let first = cache
+            .blocking()
+            .get_or_insert("ins", |alloc| alloc.from_slice(b"world"), |data| data[0])
+            .unwrap();
+        assert_eq!(first, b'w');
+        let last = block_on(assert_send_future(cache.asynchronous().get_or_insert(
+            "ins",
+            |_| async move { unreachable!("already sealed") },
+            |data| async move { data[data.len() - 1] },
+        )))
+        .unwrap();
+        assert_eq!(last, b'd');
+
+        // 3. `get_or_fetch` / `get_or_try_fetch`: pinned handle can move to a
+        // worker thread before dropping, sealing only when that worker drops!
+        let fetched = block_on(assert_send_future(
+            cache
+                .asynchronous()
+                .get_or_fetch("fetched", |alloc| async move {
+                    alloc.from_slice(b"move-across-thread")
+                }),
+        ))
+        .unwrap();
+        assert!(fetched.is_pinned());
+        // Not sealed yet while the pinned handle is still alive!
+        assert!(!cache.contains_key(&"fetched"));
+        let worker_bytes = thread::spawn(move || {
+            let out = fetched.to_vec();
+            assert!(fetched.into_buf().is_none());
+            out
+        })
+        .join()
+        .unwrap();
+        assert_eq!(worker_bytes, b"move-across-thread");
+        // Now sealed!
+        assert!(cache.contains_key(&"fetched"));
+
+        // 4. `get_or_try_fetch_with_buf` on sealed entry lets caller recover
+        // and recycle the copy buffer via `into_buf()`.
+        let mut pool_buf = Vec::with_capacity(256);
+        pool_buf.resize(18, 0);
+        let copied = cache
+            .blocking()
+            .get_or_try_fetch_with_buf(
+                "fetched",
+                |_| unreachable!("already sealed"),
+                |len| {
+                    assert_eq!(len, 18);
+                    Ok::<_, io::Error>(pool_buf)
+                },
+            )
+            .unwrap();
+        assert!(!copied.is_pinned());
+        assert_eq!(&*copied, b"move-across-thread");
+        let recovered = copied.into_buf().expect("copied slice returns buffer");
+        assert!(recovered.capacity() >= 256);
+
+        // 5. `get_or_try_fetch` sync + async mirror parity.
+        let s1 = cache
+            .blocking()
+            .get_or_try_fetch("one-cb", |alloc| alloc.from_slice(b"abc"))
+            .unwrap();
+        assert_eq!(&*s1, b"abc");
+        drop(s1);
+        let s2 = block_on(assert_send_future(
+            cache
+                .asynchronous()
+                .get_or_try_fetch("one-cb", |_| async move {
+                    Err::<PinnedBuf, _>(io::Error::other("hit"))
+                }),
+        ))
+        .unwrap();
+        assert_eq!(&*s2, b"abc");
+        cache.check_invariants();
+    }
 }
