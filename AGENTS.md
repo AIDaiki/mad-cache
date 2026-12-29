@@ -28,6 +28,7 @@ discardable-memory primitives on macOS and Windows. Priorities, in order:
 | `src/concurrent/flight.rs`           | Single-flight engine, `PinnedBuf`, `CachedSlice`  |
 | `src/concurrent/traits.rs`           | Sibling `SyncCache` and `AsyncCache` traits/views |
 | `src/concurrent/map.rs`              | Concurrent `HashCache` and `BTreeCache`           |
+| `src/concurrent/dash.rs`             | Optional `DashMap`-backed `concurrent::DashCache` |
 | `src/typed.rs`                       | Optional typed caches for values and slice DSTs  |
 | `src/evict.rs`                       | Safe eviction policies (`NoEviction`, `Sieve`, `Lru`) |
 | `src/sys.rs`                         | Safe facade, sealed `Backend` trait, and wrappers |

@@ -54,10 +54,14 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "dashmap")]
+mod dash;
 mod flight;
 mod map;
 mod traits;
 
+#[cfg(feature = "dashmap")]
+pub use dash::DashCache;
 pub use flight::{AccessError, Allocator, CachedSlice, PinnedBuf};
 pub use map::{BTreeCache, HashCache};
 pub use traits::{AsyncCache, ConcurrentCache, SyncCache, asynchronous, blocking};
@@ -111,7 +115,7 @@ mod tests {
         }
     }
 
-    fn block_on<F: Future>(fut: F) -> F::Output {
+    pub(crate) fn block_on<F: Future>(fut: F) -> F::Output {
         let mut fut = std::pin::pin!(fut);
         let tw = ThreadWaker::new();
         let waker = Waker::from(Arc::clone(&tw));

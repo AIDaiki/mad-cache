@@ -32,8 +32,9 @@
 //! `typed::BTreeCache` for fixed-size values, slices, and slice-tailed structs.
 //!
 //! For multithreaded and async applications, [`concurrent`] provides
-//! lock-free-data caches ([`concurrent::HashCache`], [`concurrent::BTreeCache`])
-//! and sibling [`concurrent::SyncCache`] / [`concurrent::AsyncCache`] traits.
+//! lock-free-data caches ([`concurrent::HashCache`], [`concurrent::BTreeCache`],
+//! and optional `concurrent::DashCache` behind `--features dashmap`) and
+//! sibling [`concurrent::SyncCache`] / [`concurrent::AsyncCache`] traits.
 //!
 //! Specific platform backends are also exported under OS submodules (such as
 //! `linux::madvise`, `macos::{madvise, mach}`, and `windows::{mem_reset,

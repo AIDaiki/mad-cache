@@ -96,9 +96,10 @@ documented in [ideas.md](ideas.md).
   `get_or_fetch`) built on the 3-callback core (D19, D20). Done: "Add simpler
   convenience methods built on the three-callback cache core"
   (I94acd27725a53477ccdd9cf2008945bc195240530870a48fc8011aff4ea941e5).
-- [ ] **3.6.** Add optional `dashmap` feature providing `concurrent::DashCache`
+- [x] **3.6.** Add optional `dashmap` feature providing `concurrent::DashCache`
   with lock-free `Policy::NoEviction` and strict lock-hierarchy eviction
-  (D18, D20).
+  (D18, D20). Done: "Add optional DashMap-backed concurrent::DashCache"
+  (Ie95d84976d1e43d9e49dfc32455d9861d303e9222aee4f12e4cb29bb9b9ed7dd).
 - [ ] **3.7.** Add mixed sync+async recursive archive extraction example and
   update `README.md`, `CHANGELOG.md`, and `AGENTS.md`.
 
