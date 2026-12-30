@@ -53,6 +53,7 @@ zerocopy = { version = "0.8.66", optional = true, features = ["alloc"] }
 
 [dev-dependencies]
 bisync2 = "0.3.2"
+maybe-async = "0.2.11"
 zerocopy = { version = "0.8.66", features = ["derive"] }
 
 [target.'cfg(unix)'.dependencies]

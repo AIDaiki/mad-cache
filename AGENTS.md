@@ -37,6 +37,7 @@ discardable-memory primitives on macOS and Windows. Priorities, in order:
 | `src/sys/win_offer.rs`               | Windows `OfferVirtualMemory` / `ReclaimVirtualMemory` |
 | `examples/bench_backends.rs`         | Cross-backend throughput/latency benchmark        |
 | `examples/bisync2/`                  | Shared sync/async cache example using `bisync2`   |
+| `examples/maybe_async/`              | Shared sync/async cache example using `maybe-async` |
 | `examples/recursive_archive.rs`      | Mixed sync+async recursive archive cache example  |
 | `examples/stress_256gib.rs`          | 256 GiB oversubscription stress test              |
 | `docs/ideas.md`                      | Design decisions, open questions, and ideas       |
