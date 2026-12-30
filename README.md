@@ -229,9 +229,10 @@ both `SyncCache` and `AsyncCache` on the same instance, and provide zero-cost
 `.blocking()` and `.asynchronous()` views for mixed sync+async pipelines. See
 [examples/recursive_archive.rs](examples/recursive_archive.rs) for a complete
 mixed async-download + sync-unpack nested archive example, and
-[examples/bisync2/main.rs](examples/bisync2/main.rs) or
-[examples/maybe_async/main.rs](examples/maybe_async/main.rs) for writing shared
-sync/async code with `bisync2` and `maybe-async`.
+[examples/bisync2/main.rs](examples/bisync2/main.rs),
+[examples/maybe_async/main.rs](examples/maybe_async/main.rs), or
+[examples/maybe_async_cfg2.rs](examples/maybe_async_cfg2.rs) for writing shared
+sync/async code with `bisync2`, `maybe-async`, and `maybe-async-cfg2`.
 
 ## Oversubscribing RAM (256 GiB stress test)
 
