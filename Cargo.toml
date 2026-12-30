@@ -52,6 +52,7 @@ dashmap = { version = "6.2.1", optional = true }
 zerocopy = { version = "0.8.66", optional = true, features = ["alloc"] }
 
 [dev-dependencies]
+bisync2 = "0.3.2"
 zerocopy = { version = "0.8.66", features = ["derive"] }
 
 [target.'cfg(unix)'.dependencies]
