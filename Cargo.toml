@@ -52,6 +52,7 @@ dashmap = { version = "6.2.1", optional = true }
 zerocopy = { version = "0.8.66", optional = true, features = ["alloc"] }
 
 [dev-dependencies]
+async-generic = "1.1.2"
 bisync2 = "0.3.2"
 maybe-async = "0.2.11"
 maybe-async-cfg2 = "0.3.0"

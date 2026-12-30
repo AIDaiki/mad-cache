@@ -35,6 +35,7 @@ discardable-memory primitives on macOS and Windows. Priorities, in order:
 | `src/sys/madvise.rs`                 | Shared sentinel-verified backend (`MADV_FREE` etc.) |
 | `src/sys/mach.rs`                    | macOS Mach `mach_vm_purgable_control` backend     |
 | `src/sys/win_offer.rs`               | Windows `OfferVirtualMemory` / `ReclaimVirtualMemory` |
+| `examples/async_generic.rs`          | Shared sync/async cache example using `async-generic` |
 | `examples/bench_backends.rs`         | Cross-backend throughput/latency benchmark        |
 | `examples/bisync2/`                  | Shared sync/async cache example using `bisync2`   |
 | `examples/maybe_async/`              | Shared sync/async cache example using `maybe-async` |
