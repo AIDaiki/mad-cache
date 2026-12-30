@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2
 
 * Added the `#![forbid(unsafe_code)]` `concurrent` module with unified
   sync+async `concurrent::HashCache` and `concurrent::BTreeCache` (zero extra
@@ -18,8 +18,11 @@
   writes.
 * Added mirror sibling traits `concurrent::SyncCache` (`blocking::Cache`) and
   `concurrent::AsyncCache` (`asynchronous::Cache`) with `.blocking()` and
-  `.asynchronous()` zero-cost views for `bisync2`, `async-generic`,
-  `maybe-async`, and `maybe-async-cfg2`.
+  `.asynchronous()` zero-cost views, along with runnable examples for mixed
+  sync+async recursive archives (`recursive_archive`) and shared sync/async
+  code using `bisync2`, `maybe-async`, `maybe-async-cfg2`, and `async-generic`.
+* Kept minimum supported Rust version at 1.88 (edition 2024) with zero new
+  dependencies in default builds.
 
 ## 0.1.1
 

@@ -127,7 +127,7 @@ Starting with 0.1.1, enable `typed` for typed caches. Add `zerocopy` with
 
 ```toml
 [dependencies]
-mad-cache = { version = "0.1.1", features = ["typed"] }
+mad-cache = { version = "0.1.2", features = ["typed"] }
 zerocopy = { version = "0.8.66", features = ["derive"] }
 ```
 
@@ -174,11 +174,19 @@ destination only after a successful read.
 
 ### Multithreaded and async caches
 
-For multithreaded or mixed sync+async workloads, use `mad_cache::concurrent`
-instead of wrapping `HashCache` in a `Mutex`. All heavy work — producing
-multi-megabyte objects, copying and verifying discardable bytes, scanning
-sentinels, unmapping evicted entries, and running user callbacks — executes
-outside cache locks, so recursive cache lookups cannot deadlock:
+Starting with 0.1.2, for multithreaded or mixed sync+async workloads, use
+`mad_cache::concurrent` instead of wrapping `HashCache` in a `Mutex`. All heavy
+work — producing multi-megabyte objects, copying and verifying discardable
+bytes, scanning sentinels, unmapping evicted entries, and running user
+callbacks — executes outside cache locks, so recursive cache lookups cannot
+deadlock:
+
+```toml
+[dependencies]
+# `concurrent::HashCache` and `concurrent::BTreeCache` need no extra features.
+# Enable `dashmap` for sharded `concurrent::DashCache`:
+mad-cache = { version = "0.1.2", features = ["dashmap"] }
+```
 
 ```rust
 use std::io;
@@ -274,7 +282,7 @@ the full measurements. For workloads with unbounded distinct keys, prefer
 
 ## Supported platforms
 
-`mad-cache` 0.1.1 supports the following backends:
+`mad-cache` 0.1.2 supports the following backends:
 * **Linux / Android:** `linux::madvise` (`MADV_FREE`), tested directly.
 * **macOS:** both `macos::madvise` (`MADV_FREE_REUSABLE`, default) and
   `macos::mach` (`mach_vm_purgable_control`, opt-in via `--features
@@ -298,7 +306,7 @@ cargo test
 
 ## Documentation
 
-* [CHANGELOG.md](CHANGELOG.md): release notes, including what's new in 0.1.1.
+* [CHANGELOG.md](CHANGELOG.md): release notes, including what's new in 0.1.2.
 * [AGENTS.md](AGENTS.md): guide for contributors, both humans and AI agents.
 * [docs/ideas.md](docs/ideas.md): design decisions, open questions, and ideas.
 * [docs/plan.md](docs/plan.md): ordered development plan.
