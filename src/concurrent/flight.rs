@@ -182,10 +182,12 @@ impl<E: fmt::Display> fmt::Display for AccessError<E> {
     }
 }
 
+// `Callback` displays its inner error, so `source` continues with the inner
+// error's own source instead of repeating that error.
 impl<E: std::error::Error + 'static> std::error::Error for AccessError<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Callback(err) => Some(err),
+            Self::Callback(err) => err.source(),
             Self::BufferTooSmall { .. } => None,
         }
     }

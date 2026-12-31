@@ -1517,4 +1517,51 @@ mod tests {
         assert!(!small.contains_key(&7));
         small.check_invariants();
     }
+
+    #[test]
+    fn callback_errors_are_transparent_in_error_chains() {
+        // An error with a cause of its own, to tell the callback's error
+        // from that error's source.
+        #[derive(Debug)]
+        struct Unpack(io::Error);
+        impl std::fmt::Display for Unpack {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("cannot unpack")
+            }
+        }
+        impl std::error::Error for Unpack {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        fn unpack() -> Unpack {
+            Unpack(io::Error::other("bad CRC"))
+        }
+        // The messages that an error reporter prints for `err`.
+        fn chain(err: &dyn std::error::Error) -> Vec<String> {
+            let mut messages = vec![err.to_string()];
+            let mut source = err.source();
+            while let Some(err) = source {
+                messages.push(err.to_string());
+                source = err.source();
+            }
+            messages
+        }
+
+        // `Callback` stands for the callback's error: it adds no message of
+        // its own and does not list that error a second time as its source.
+        let expected = ["cannot unpack", "bad CRC"];
+        assert_eq!(chain(&unpack()), expected);
+        assert_eq!(chain(&AccessError::Callback(unpack())), expected);
+        assert_eq!(chain(&RangeError::Callback(unpack())), expected);
+
+        let too_small = AccessError::<Unpack>::BufferTooSmall {
+            needed: 8,
+            actual: 4,
+        };
+        assert_eq!(
+            chain(&too_small),
+            ["copy buffer too small: needed 8 bytes, got 4"]
+        );
+    }
 }
