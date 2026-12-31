@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+* **Breaking:** the single-flight methods of `concurrent::SyncCache` and
+  `concurrent::AsyncCache` (`get_or_try_insert_with_buf`, `get_or_try_insert`,
+  `get_or_insert`, `get_or_try_fetch_with_buf`, `get_or_try_fetch`, and
+  `get_or_fetch`) take the key as `&K` instead of `K`, as the range reads do.
+  A hit no longer needs an owned key, and a miss clones the key to store it.
+  The provided methods of `AsyncCache` no longer require `K: Send`.
+
 ## 0.1.2
 
 * Added the `#![forbid(unsafe_code)]` `concurrent` module with unified

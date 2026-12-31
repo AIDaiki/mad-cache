@@ -982,9 +982,11 @@ pub(crate) trait MapBackend<K, B: Backend>: Sync {
 }
 
 /// Synchronous three-callback single-flight driver.
+///
+/// The key is borrowed, so a hit neither needs nor clones an owned key.
 pub(crate) fn run_sync<T, K, B, P, U, A, Buf, R, E>(
     table: &T,
-    key: K,
+    key: &K,
     produce: P,
     use_data: U,
     alloc_buf: A,
@@ -1003,7 +1005,7 @@ where
     let mut reused_buf: Option<Buf> = None;
 
     loop {
-        let (shared, entry_id, hit_handle) = match table.lookup_or_start(&key) {
+        let (shared, entry_id, hit_handle) = match table.lookup_or_start(key) {
             LookupOutcome::Produce(guard) => {
                 let prod = produce.take().expect("produce called at most once");
                 let pinned_buf = prod(Allocator::new()).map_err(AccessError::Callback)?;
@@ -1059,14 +1061,14 @@ where
             .expect("0..shared.len() is always in bounds");
         if intact {
             if let Some(handle) = hit_handle {
-                table.record_hit(&key, entry_id, handle);
+                table.record_hit(key, entry_id, handle);
             }
             let slice = CachedSlice::from_copied(buf, len);
             let consumer = use_data.take().expect("use_data called at most once");
             return consumer(slice).map_err(AccessError::Callback);
         }
 
-        table.remove_reclaimed(&key, entry_id);
+        table.remove_reclaimed(key, entry_id);
         reused_buf = Some(buf);
     }
 }
@@ -1074,14 +1076,14 @@ where
 /// Asynchronous three-callback single-flight driver.
 pub(crate) async fn run_async<T, K, B, P, PFut, U, UFut, A, AFut, Buf, R, E>(
     table: &T,
-    key: K,
+    key: &K,
     produce: P,
     use_data: U,
     alloc_buf: A,
 ) -> Result<R, AccessError<E>>
 where
     T: MapBackend<K, B> + ?Sized,
-    K: Send,
+    K: Sync,
     B: Backend + 'static,
     P: FnOnce(Allocator<B>) -> PFut + Send,
     PFut: Future<Output = Result<PinnedBuf<B>, E>> + Send,
@@ -1099,7 +1101,7 @@ where
     let mut reused_buf: Option<Buf> = None;
 
     loop {
-        let (shared, entry_id, hit_handle) = match table.lookup_or_start(&key) {
+        let (shared, entry_id, hit_handle) = match table.lookup_or_start(key) {
             LookupOutcome::Produce(guard) => {
                 let prod = produce.take().expect("produce called at most once");
                 let pinned_buf = prod(Allocator::new())
@@ -1155,14 +1157,14 @@ where
             .expect("0..shared.len() is always in bounds");
         if intact {
             if let Some(handle) = hit_handle {
-                table.record_hit(&key, entry_id, handle);
+                table.record_hit(key, entry_id, handle);
             }
             let slice = CachedSlice::from_copied(buf, len);
             let consumer = use_data.take().expect("use_data called at most once");
             return consumer(slice).await.map_err(AccessError::Callback);
         }
 
-        table.remove_reclaimed(&key, entry_id);
+        table.remove_reclaimed(key, entry_id);
         reused_buf = Some(buf);
     }
 }

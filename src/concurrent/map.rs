@@ -908,7 +908,7 @@ where
 {
     fn get_or_try_insert_with_buf<P, U, A, Buf, R, E>(
         &self,
-        key: K,
+        key: &K,
         produce: P,
         use_data: U,
         alloc_buf: A,
@@ -963,7 +963,7 @@ where
 {
     fn get_or_try_insert_with_buf<P, PFut, U, UFut, A, AFut, Buf, R, E>(
         &self,
-        key: K,
+        key: &K,
         produce: P,
         use_data: U,
         alloc_buf: A,
@@ -1249,7 +1249,7 @@ where
 {
     fn get_or_try_insert_with_buf<P, U, A, Buf, R, E>(
         &self,
-        key: K,
+        key: &K,
         produce: P,
         use_data: U,
         alloc_buf: A,
@@ -1303,7 +1303,7 @@ where
 {
     fn get_or_try_insert_with_buf<P, PFut, U, UFut, A, AFut, Buf, R, E>(
         &self,
-        key: K,
+        key: &K,
         produce: P,
         use_data: U,
         alloc_buf: A,

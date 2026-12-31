@@ -262,7 +262,7 @@ async fn download_floppy_7z<C: asynchronous::Cache<ArchiveKey>>(
 ) -> io::Result<usize> {
     cache
         .get_or_try_insert(
-            ArchiveKey::Floppy7z(disk),
+            &ArchiveKey::Floppy7z(disk),
             |alloc| async move {
                 counters.downloads.fetch_add(1, Ordering::SeqCst);
                 // Simulate async network latency across an `.await` point.
@@ -294,7 +294,7 @@ fn unpack_floppy_image<C: blocking::Cache<ArchiveKey>>(
     counters.seven_zip_unpacks.fetch_add(1, Ordering::SeqCst);
     cache
         .get_or_try_insert_with_buf(
-            ArchiveKey::Floppy7z(disk),
+            &ArchiveKey::Floppy7z(disk),
             // Runs only if nobody has started the download yet. If the async
             // downloader is in flight, this worker waits for it instead.
             |alloc| {

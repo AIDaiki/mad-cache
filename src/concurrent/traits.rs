@@ -115,6 +115,8 @@ pub trait SyncCache<K>: ConcurrentCache<K> {
     ///    on the verified [`CachedSlice`]. If OS reclamation is detected, the
     ///    dead entry is lazily removed and the lookup retries.
     ///
+    /// The key is borrowed: a hit needs no owned key, and a miss clones it.
+    ///
     /// No cache, eviction, or shard lock is held during `produce`, `use_data`,
     /// `alloc_buf`, or waiting, so callbacks may use the same cache. Waiting
     /// for another caller's `produce` is still a dependency between keys: a
@@ -123,7 +125,7 @@ pub trait SyncCache<K>: ConcurrentCache<K> {
     /// [Deadlocks](crate::concurrent#deadlocks).
     fn get_or_try_insert_with_buf<P, U, A, Buf, R, E>(
         &self,
-        key: K,
+        key: &K,
         produce: P,
         use_data: U,
         alloc_buf: A,
@@ -137,7 +139,7 @@ pub trait SyncCache<K>: ConcurrentCache<K> {
     /// Two-callback fallible access built on [`Self::get_or_try_insert_with_buf`],
     /// using a newly allocated `Vec<u8>` only when reading from already-sealed
     /// OS-discardable memory.
-    fn get_or_try_insert<P, U, R, E>(&self, key: K, produce: P, use_data: U) -> Result<R, E>
+    fn get_or_try_insert<P, U, R, E>(&self, key: &K, produce: P, use_data: U) -> Result<R, E>
     where
         P: FnOnce(Allocator<Self::Backend>) -> Result<PinnedBuf<Self::Backend>, E>,
         U: FnOnce(CachedSlice<Vec<u8>, Self::Backend>) -> Result<R, E>,
@@ -153,7 +155,7 @@ pub trait SyncCache<K>: ConcurrentCache<K> {
 
     /// Two-callback access with an `io::Result` producer and an infallible
     /// consumer, using a default `Vec<u8>` copy buffer on discardable hits.
-    fn get_or_insert<P, U, R>(&self, key: K, produce: P, use_data: U) -> io::Result<R>
+    fn get_or_insert<P, U, R>(&self, key: &K, produce: P, use_data: U) -> io::Result<R>
     where
         P: FnOnce(Allocator<Self::Backend>) -> io::Result<PinnedBuf<Self::Backend>>,
         U: FnOnce(CachedSlice<Vec<u8>, Self::Backend>) -> R,
@@ -168,7 +170,7 @@ pub trait SyncCache<K>: ConcurrentCache<K> {
     /// non-discardable until the last pinned handle is dropped.
     fn get_or_try_fetch_with_buf<P, A, Buf, E>(
         &self,
-        key: K,
+        key: &K,
         produce: P,
         alloc_buf: A,
     ) -> Result<CachedSlice<Buf, Self::Backend>, AccessError<E>>
@@ -185,7 +187,7 @@ pub trait SyncCache<K>: ConcurrentCache<K> {
     /// already-discardable hits).
     fn get_or_try_fetch<P, E>(
         &self,
-        key: K,
+        key: &K,
         produce: P,
     ) -> Result<CachedSlice<Vec<u8>, Self::Backend>, E>
     where
@@ -195,7 +197,11 @@ pub trait SyncCache<K>: ConcurrentCache<K> {
     }
 
     /// One-callback `io::Result` access returning a verified [`CachedSlice`].
-    fn get_or_fetch<P>(&self, key: K, produce: P) -> io::Result<CachedSlice<Vec<u8>, Self::Backend>>
+    fn get_or_fetch<P>(
+        &self,
+        key: &K,
+        produce: P,
+    ) -> io::Result<CachedSlice<Vec<u8>, Self::Backend>>
     where
         P: FnOnce(Allocator<Self::Backend>) -> io::Result<PinnedBuf<Self::Backend>>,
     {
@@ -330,7 +336,7 @@ pub trait AsyncCache<K>: ConcurrentCache<K> {
     /// [Deadlocks](crate::concurrent#deadlocks).
     fn get_or_try_insert_with_buf<P, PFut, U, UFut, A, AFut, Buf, R, E>(
         &self,
-        key: K,
+        key: &K,
         produce: P,
         use_data: U,
         alloc_buf: A,
@@ -349,12 +355,11 @@ pub trait AsyncCache<K>: ConcurrentCache<K> {
     /// Asynchronous sibling of [`SyncCache::get_or_try_insert`].
     fn get_or_try_insert<P, PFut, U, UFut, R, E>(
         &self,
-        key: K,
+        key: &K,
         produce: P,
         use_data: U,
     ) -> impl Future<Output = Result<R, E>> + Send
     where
-        K: Send,
         P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
         PFut: Future<Output = Result<PinnedBuf<Self::Backend>, E>> + Send,
         U: FnOnce(CachedSlice<Vec<u8>, Self::Backend>) -> UFut + Send,
@@ -362,13 +367,13 @@ pub trait AsyncCache<K>: ConcurrentCache<K> {
         R: Send,
         E: Send,
     {
+        // The inner future is `Send` for every `K`. Wrapping it, instead of
+        // capturing `key`, keeps this method free of a `K: Sync` bound.
+        let access = self.get_or_try_insert_with_buf(key, produce, use_data, |len| async move {
+            Ok(vec![0u8; len])
+        });
         async move {
-            match self
-                .get_or_try_insert_with_buf(key, produce, use_data, |len| async move {
-                    Ok(vec![0u8; len])
-                })
-                .await
-            {
+            match access.await {
                 Ok(val) => Ok(val),
                 Err(AccessError::Callback(err)) => Err(err),
                 Err(AccessError::BufferTooSmall { .. }) => {
@@ -381,12 +386,11 @@ pub trait AsyncCache<K>: ConcurrentCache<K> {
     /// Asynchronous sibling of [`SyncCache::get_or_insert`].
     fn get_or_insert<P, PFut, U, UFut, R>(
         &self,
-        key: K,
+        key: &K,
         produce: P,
         use_data: U,
     ) -> impl Future<Output = io::Result<R>> + Send
     where
-        K: Send,
         P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
         PFut: Future<Output = io::Result<PinnedBuf<Self::Backend>>> + Send,
         U: FnOnce(CachedSlice<Vec<u8>, Self::Backend>) -> UFut + Send,
@@ -399,12 +403,11 @@ pub trait AsyncCache<K>: ConcurrentCache<K> {
     /// Asynchronous sibling of [`SyncCache::get_or_try_fetch_with_buf`].
     fn get_or_try_fetch_with_buf<P, PFut, A, AFut, Buf, E>(
         &self,
-        key: K,
+        key: &K,
         produce: P,
         alloc_buf: A,
     ) -> impl Future<Output = Result<CachedSlice<Buf, Self::Backend>, AccessError<E>>> + Send
     where
-        K: Send,
         P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
         PFut: Future<Output = Result<PinnedBuf<Self::Backend>, E>> + Send,
         A: FnOnce(usize) -> AFut + Send,
@@ -422,11 +425,10 @@ pub trait AsyncCache<K>: ConcurrentCache<K> {
     /// `tokio::task::spawn_blocking`) with zero extra copies.
     fn get_or_try_fetch<P, PFut, E>(
         &self,
-        key: K,
+        key: &K,
         produce: P,
     ) -> impl Future<Output = Result<CachedSlice<Vec<u8>, Self::Backend>, E>> + Send
     where
-        K: Send,
         P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
         PFut: Future<Output = Result<PinnedBuf<Self::Backend>, E>> + Send,
         E: Send,
@@ -437,11 +439,10 @@ pub trait AsyncCache<K>: ConcurrentCache<K> {
     /// Asynchronous sibling of [`SyncCache::get_or_fetch`].
     fn get_or_fetch<P, PFut>(
         &self,
-        key: K,
+        key: &K,
         produce: P,
     ) -> impl Future<Output = io::Result<CachedSlice<Vec<u8>, Self::Backend>>> + Send
     where
-        K: Send,
         P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
         PFut: Future<Output = io::Result<PinnedBuf<Self::Backend>>> + Send,
     {
@@ -581,7 +582,7 @@ pub mod blocking {
     impl<K, C: Cache<K>> Cache<K> for View<'_, C> {
         fn get_or_try_insert_with_buf<P, U, A, Buf, R, E>(
             &self,
-            key: K,
+            key: &K,
             produce: P,
             use_data: U,
             alloc_buf: A,
@@ -711,7 +712,7 @@ pub mod asynchronous {
     impl<K, C: Cache<K>> Cache<K> for View<'_, C> {
         fn get_or_try_insert_with_buf<P, PFut, U, UFut, A, AFut, Buf, R, E>(
             &self,
-            key: K,
+            key: &K,
             produce: P,
             use_data: U,
             alloc_buf: A,
@@ -830,7 +831,7 @@ macro_rules! delegate_sync_cache {
         impl<K, C: SyncCache<K> + ?Sized> SyncCache<K> for $($wrapper)+ {
             fn get_or_try_insert_with_buf<P, U, A, Buf, R, E>(
                 &self,
-                key: K,
+                key: &K,
                 produce: P,
                 use_data: U,
                 alloc_buf: A,
@@ -889,7 +890,7 @@ macro_rules! delegate_async_cache {
         impl<K, C: AsyncCache<K> + ?Sized> AsyncCache<K> for $($wrapper)+ {
             fn get_or_try_insert_with_buf<P, PFut, U, UFut, A, AFut, Buf, R, E>(
                 &self,
-                key: K,
+                key: &K,
                 produce: P,
                 use_data: U,
                 alloc_buf: A,

@@ -49,7 +49,7 @@
 //! let cache = HashCache::<&str>::new(Policy::NoEviction);
 //! let sum = cache
 //!     .get_or_try_insert_with_buf(
-//!         "blob",
+//!         &"blob",
 //!         |alloc| {
 //!             let mut buf = alloc.alloc(16)?;
 //!             buf.fill(3);
@@ -264,7 +264,7 @@ mod tests {
             let ac0 = Arc::clone(&all_consuming);
             s.spawn(move || {
                 let res = c0.blocking().get_or_try_insert_with_buf(
-                    "chunk",
+                    &"chunk",
                     |alloc| {
                         p0.fetch_add(1, Ordering::SeqCst);
                         ps0.wait();
@@ -299,7 +299,7 @@ mod tests {
                 let ac = Arc::clone(&all_consuming);
                 handles.push(s.spawn(move || {
                     let res = c.blocking().get_or_try_insert_with_buf(
-                        "chunk",
+                        &"chunk",
                         |_| {
                             p.fetch_add(1, Ordering::SeqCst);
                             unreachable!("waiter must not produce");
@@ -342,7 +342,7 @@ mod tests {
         let len = cache
             .blocking()
             .get_or_try_insert_with_buf(
-                "chunk",
+                &"chunk",
                 |_| unreachable!("already cached"),
                 |data| {
                     assert!(!data.is_pinned());
@@ -372,7 +372,7 @@ mod tests {
         let err = cache
             .blocking()
             .get_or_try_insert_with_buf(
-                "k",
+                &"k",
                 |_| unreachable!("already cached"),
                 |_| -> io::Result<()> { unreachable!("must not run on short buffer") },
                 |_| Ok::<_, io::Error>([0u8; 4]),
@@ -393,7 +393,7 @@ mod tests {
         let out = cache
             .blocking()
             .get_or_try_insert_with_buf(
-                "k",
+                &"k",
                 |alloc| alloc.from_slice(b"regenerated"),
                 |data| {
                     assert!(data.is_pinned());
@@ -422,7 +422,7 @@ mod tests {
         let out = cache
             .blocking()
             .get_or_try_insert_with_buf(
-                "grow",
+                &"grow",
                 |alloc| alloc.from_slice(b"local-pinned-fallback"),
                 |data| {
                     assert!(data.is_pinned());
@@ -456,17 +456,17 @@ mod tests {
         let result = cache
             .blocking()
             .get_or_try_insert_with_buf(
-                "file.dll".to_string(),
+                &"file.dll".to_string(),
                 |alloc| {
                     let cab_bytes = cache
                         .blocking()
                         .get_or_try_insert_with_buf(
-                            "win95.cab".to_string(),
+                            &"win95.cab".to_string(),
                             |alloc| {
                                 let floppy = cache
                                     .blocking()
                                     .get_or_try_insert_with_buf(
-                                        "disk1.7z".to_string(),
+                                        &"disk1.7z".to_string(),
                                         |alloc| alloc.from_slice(b"FLOPPY:CAB:FILE"),
                                         |data| Ok::<_, io::Error>(data.to_vec()),
                                         |len| Ok(vec![0u8; len]),
@@ -480,7 +480,7 @@ mod tests {
                                 let nested = cache
                                     .blocking()
                                     .get_or_try_insert_with_buf(
-                                        "win95.cab".to_string(),
+                                        &"win95.cab".to_string(),
                                         |_| unreachable!("already pinned"),
                                         |inner| {
                                             assert!(inner.is_pinned());
@@ -516,7 +516,7 @@ mod tests {
 
         let len = sync
             .get_or_try_insert(
-                "a",
+                &"a",
                 |alloc| {
                     // `produce` must not wait for its own key, but it may
                     // look at it: non-producing reads report a miss.
@@ -550,9 +550,9 @@ mod tests {
         let w = flag();
         let waker = Waker::from(Arc::clone(&w));
         let mut cx = Context::from_waker(&waker);
-        let mut fut = Box::pin(ac.get_or_fetch("a", |alloc| async move {
+        let mut fut = Box::pin(ac.get_or_fetch(&"a", |alloc| async move {
             let again = ac
-                .get_or_fetch("a", |_| async move { unreachable!("a is in production") })
+                .get_or_fetch(&"a", |_| async move { unreachable!("a is in production") })
                 .await?;
             alloc.from_slice(&again)
         }));
@@ -565,7 +565,7 @@ mod tests {
 
         // Dropping the future releases the key for other callers.
         drop(fut);
-        let a = block_on(ac.get_or_fetch("a", |alloc| async move { alloc.from_slice(b"a") }));
+        let a = block_on(ac.get_or_fetch(&"a", |alloc| async move { alloc.from_slice(b"a") }));
         assert_eq!(&*a.unwrap(), b"a");
 
         // 2. `produce` for "x" requests "y" while `produce` for "y" requests
@@ -576,20 +576,20 @@ mod tests {
         let waker_y = Waker::from(Arc::clone(&wy));
         let mut cx_x = Context::from_waker(&waker_x);
         let mut cx_y = Context::from_waker(&waker_y);
-        let mut fut_x = Box::pin(ac.get_or_fetch("x", {
+        let mut fut_x = Box::pin(ac.get_or_fetch(&"x", {
             let opened = gate.wait();
             move |alloc| async move {
                 opened.await;
                 let y = ac
-                    .get_or_fetch("y", |_| async move { unreachable!("y is in production") })
+                    .get_or_fetch(&"y", |_| async move { unreachable!("y is in production") })
                     .await?;
                 alloc.from_slice(&y)
             }
         }));
-        let mut fut_y = std::pin::pin!(ac.get_or_fetch("y", |alloc| async move {
+        let mut fut_y = std::pin::pin!(ac.get_or_fetch(&"y", |alloc| async move {
             // Produces "x" itself once `fut_x` is dropped.
             let x = ac
-                .get_or_fetch("x", |alloc| async move { alloc.from_slice(b"x") })
+                .get_or_fetch(&"x", |alloc| async move { alloc.from_slice(b"x") })
                 .await?;
             alloc.from_slice(&x)
         }));
@@ -637,7 +637,7 @@ mod tests {
                 let err = c1
                     .blocking()
                     .get_or_try_insert_with_buf(
-                        1,
+                        &1,
                         |_| {
                             st1.wait();
                             go1.wait();
@@ -655,7 +655,7 @@ mod tests {
             let h2 = s.spawn(move || {
                 c2.blocking()
                     .get_or_try_insert_with_buf(
-                        1,
+                        &1,
                         |alloc| alloc.from_slice(b"fallback"),
                         |data| Ok::<_, io::Error>(data.to_vec()),
                         |len| Ok(vec![0u8; len]),
@@ -679,7 +679,7 @@ mod tests {
             let h1 = s.spawn(move || {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let _ = c1.blocking().get_or_try_insert_with_buf(
-                        2,
+                        &2,
                         |_| {
                             st1.wait();
                             go1.wait();
@@ -696,7 +696,7 @@ mod tests {
             let h2 = s.spawn(move || {
                 c2.blocking()
                     .get_or_try_insert_with_buf(
-                        2,
+                        &2,
                         |alloc| alloc.from_slice(b"recovered"),
                         |data| Ok::<_, io::Error>(data.to_vec()),
                         |len| Ok(vec![0u8; len]),
@@ -727,7 +727,7 @@ mod tests {
             let h_async = s.spawn(move || {
                 block_on(assert_send_future(
                     c_async.asynchronous().get_or_try_insert_with_buf(
-                        "floppy",
+                        &"floppy",
                         move |alloc| async move {
                             pe.wait();
                             g_async.wait().await;
@@ -746,7 +746,7 @@ mod tests {
                 c_sync
                     .blocking()
                     .get_or_try_insert_with_buf(
-                        "floppy",
+                        &"floppy",
                         |_| unreachable!("async task produces"),
                         |data| {
                             assert!(data.is_pinned());
@@ -776,7 +776,7 @@ mod tests {
                 c_sync
                     .blocking()
                     .get_or_try_insert_with_buf(
-                        "cab",
+                        &"cab",
                         |alloc| {
                             st.wait();
                             rel.wait();
@@ -793,7 +793,7 @@ mod tests {
             let h_async = s.spawn(move || {
                 block_on(assert_send_future(
                     c_async.asynchronous().get_or_try_insert_with_buf(
-                        "cab",
+                        &"cab",
                         |_| async move { unreachable!("sync thread produces") },
                         |data| async move {
                             assert!(data.is_pinned());
@@ -839,7 +839,7 @@ mod tests {
         // 1. Cancelled async producer detaches slot and wakes waiting task.
         let gate = Gate::new();
         let mut prod_fut = Box::pin(async_cache.get_or_try_insert_with_buf(
-            "cancel-prod",
+            &"cancel-prod",
             {
                 let g = Arc::clone(&gate);
                 move |alloc| async move {
@@ -858,7 +858,7 @@ mod tests {
         ));
 
         let mut wait_fut = std::pin::pin!(async_cache.get_or_try_insert_with_buf(
-            "cancel-prod",
+            &"cancel-prod",
             |alloc| async move { alloc.from_slice(b"after-cancel") },
             |data| async move { Ok::<_, io::Error>(data.to_vec()) },
             |len| async move { Ok(vec![0u8; len]) },
@@ -885,7 +885,7 @@ mod tests {
         // still releases its holder claim and seals the entry!
         let gate2 = Gate::new();
         let mut prod2 = std::pin::pin!(async_cache.get_or_try_insert_with_buf(
-            "cancel-waiter",
+            &"cancel-waiter",
             {
                 let g = Arc::clone(&gate2);
                 move |alloc| async move {
@@ -904,7 +904,7 @@ mod tests {
         ));
 
         let mut waiter2 = Box::pin(async_cache.get_or_try_insert_with_buf(
-            "cancel-waiter",
+            &"cancel-waiter",
             |_| async move { unreachable!() },
             |data| async move { Ok::<_, io::Error>(data.to_vec()) },
             |len| async move { Ok(vec![0u8; len]) },
@@ -947,7 +947,7 @@ mod tests {
         let sum = cache
             .blocking()
             .get_or_try_insert_with_buf(
-                2,
+                &2,
                 |alloc| alloc.from_slice(&oversized),
                 |data| {
                     assert!(data.is_pinned());
@@ -975,7 +975,7 @@ mod tests {
         fn load_sync<C: blocking::Cache<String>>(cache: &C, key: String) -> Vec<u8> {
             cache
                 .get_or_try_insert_with_buf(
-                    key,
+                    &key,
                     |alloc| alloc.from_slice(b"mirror-api"),
                     |data| Ok::<_, io::Error>(data.to_vec()),
                     |len| Ok(vec![0u8; len]),
@@ -986,7 +986,7 @@ mod tests {
         async fn load_async<C: asynchronous::Cache<String>>(cache: &C, key: String) -> Vec<u8> {
             cache
                 .get_or_try_insert_with_buf(
-                    key,
+                    &key,
                     |alloc| async move { alloc.from_slice(b"mirror-api") },
                     |data| async move { Ok::<_, io::Error>(data.to_vec()) },
                     |len| async move { Ok(vec![0u8; len]) },
@@ -1055,7 +1055,7 @@ mod tests {
         let n = cache
             .blocking()
             .get_or_try_insert(
-                "try_ins",
+                &"try_ins",
                 |alloc| alloc.from_slice(b"hello"),
                 |data| {
                     assert!(data.is_pinned());
@@ -1065,7 +1065,7 @@ mod tests {
             .unwrap();
         assert_eq!(n, 5);
         let bytes = block_on(assert_send_future(cache.asynchronous().get_or_try_insert(
-            "try_ins",
+            &"try_ins",
             |_| async move { unreachable!("already sealed") },
             |data| async move {
                 assert!(!data.is_pinned());
@@ -1078,11 +1078,11 @@ mod tests {
         // 2. `get_or_insert` (infallible consumer, sync + async)
         let first = cache
             .blocking()
-            .get_or_insert("ins", |alloc| alloc.from_slice(b"world"), |data| data[0])
+            .get_or_insert(&"ins", |alloc| alloc.from_slice(b"world"), |data| data[0])
             .unwrap();
         assert_eq!(first, b'w');
         let last = block_on(assert_send_future(cache.asynchronous().get_or_insert(
-            "ins",
+            &"ins",
             |_| async move { unreachable!("already sealed") },
             |data| async move { data[data.len() - 1] },
         )))
@@ -1094,7 +1094,7 @@ mod tests {
         let fetched = block_on(assert_send_future(
             cache
                 .asynchronous()
-                .get_or_fetch("fetched", |alloc| async move {
+                .get_or_fetch(&"fetched", |alloc| async move {
                     alloc.from_slice(b"move-across-thread")
                 }),
         ))
@@ -1120,7 +1120,7 @@ mod tests {
         let copied = cache
             .blocking()
             .get_or_try_fetch_with_buf(
-                "fetched",
+                &"fetched",
                 |_| unreachable!("already sealed"),
                 |len| {
                     assert_eq!(len, 18);
@@ -1136,19 +1136,104 @@ mod tests {
         // 5. `get_or_try_fetch` sync + async mirror parity.
         let s1 = cache
             .blocking()
-            .get_or_try_fetch("one-cb", |alloc| alloc.from_slice(b"abc"))
+            .get_or_try_fetch(&"one-cb", |alloc| alloc.from_slice(b"abc"))
             .unwrap();
         assert_eq!(&*s1, b"abc");
         drop(s1);
         let s2 = block_on(assert_send_future(
             cache
                 .asynchronous()
-                .get_or_try_fetch("one-cb", |_| async move {
+                .get_or_try_fetch(&"one-cb", |_| async move {
                     Err::<PinnedBuf, _>(io::Error::other("hit"))
                 }),
         ))
         .unwrap();
         assert_eq!(&*s2, b"abc");
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn single_flight_methods_borrow_the_key_and_clone_it_only_on_a_miss() {
+        static CLONES: AtomicUsize = AtomicUsize::new(0);
+        #[derive(PartialEq, Eq, Hash)]
+        struct CountedKey(u32);
+        impl Clone for CountedKey {
+            fn clone(&self) -> Self {
+                CLONES.fetch_add(1, Ordering::SeqCst);
+                Self(self.0)
+            }
+        }
+
+        // The provided async methods ask nothing of the key type: their
+        // futures are `Send` without a `K: Send` or `K: Sync` bound.
+        fn len_of_any_key<K, C: asynchronous::Cache<K>>(
+            cache: &C,
+            key: &K,
+        ) -> impl Future<Output = io::Result<usize>> + Send {
+            cache.get_or_insert(
+                key,
+                |alloc| async move { alloc.from_slice(b"abc") },
+                |data| async move { data.len() },
+            )
+        }
+
+        let cache = HashCache::<CountedKey>::new(Policy::Lru(Limits::entries(2)));
+        let (sync, asynchronous) = (cache.blocking(), cache.asynchronous());
+        let key = CountedKey(1);
+
+        // A miss clones the key to store it.
+        assert_eq!(block_on(len_of_any_key(&asynchronous, &key)).unwrap(), 3);
+        let clones_on_miss = CLONES.load(Ordering::SeqCst);
+        assert!(clones_on_miss > 0);
+
+        // A hit through any of the six methods clones nothing, blocking...
+        let cached = |_| -> io::Result<PinnedBuf> { unreachable!("cached") };
+        let len = sync
+            .get_or_try_insert_with_buf(
+                &key,
+                cached,
+                |data| Ok(data.len()),
+                |len| Ok(vec![0u8; len]),
+            )
+            .unwrap();
+        assert_eq!(len, 3);
+        let len = sync.get_or_try_insert(&key, cached, |data| Ok(data.len()));
+        assert_eq!(len.unwrap(), 3);
+        let len = sync.get_or_insert(&key, cached, |data| data.len());
+        assert_eq!(len.unwrap(), 3);
+        let data = sync.get_or_try_fetch_with_buf(&key, cached, |len| Ok(vec![0u8; len]));
+        assert_eq!(&*data.unwrap(), b"abc");
+        assert_eq!(&*sync.get_or_try_fetch(&key, cached).unwrap(), b"abc");
+        assert_eq!(&*sync.get_or_fetch(&key, cached).unwrap(), b"abc");
+
+        // ...or asynchronous.
+        let cached = |_| async move { Err::<PinnedBuf, _>(io::Error::other("cached")) };
+        block_on(async {
+            let len = asynchronous
+                .get_or_try_insert_with_buf(
+                    &key,
+                    cached,
+                    |data| async move { Ok(data.len()) },
+                    |len| async move { Ok(vec![0u8; len]) },
+                )
+                .await
+                .unwrap();
+            assert_eq!(len, 3);
+            let len = asynchronous
+                .get_or_try_insert(&key, cached, |data| async move { Ok(data.len()) })
+                .await;
+            assert_eq!(len.unwrap(), 3);
+            assert_eq!(len_of_any_key(&asynchronous, &key).await.unwrap(), 3);
+            let data = asynchronous
+                .get_or_try_fetch_with_buf(&key, cached, |len| async move { Ok(vec![0u8; len]) })
+                .await;
+            assert_eq!(&*data.unwrap(), b"abc");
+            let data = asynchronous.get_or_try_fetch(&key, cached).await;
+            assert_eq!(&*data.unwrap(), b"abc");
+            let data = asynchronous.get_or_fetch(&key, cached).await;
+            assert_eq!(&*data.unwrap(), b"abc");
+        });
+        assert_eq!(CLONES.load(Ordering::SeqCst), clones_on_miss);
         cache.check_invariants();
     }
 
@@ -1330,7 +1415,7 @@ mod tests {
                     cache
                         .blocking()
                         .get_or_insert(
-                            "solid",
+                            &"solid",
                             |_| unreachable!("single flight"),
                             |data| {
                                 assert!(data.is_pinned());

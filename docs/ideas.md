@@ -189,7 +189,7 @@ planned in [plan.md](plan.md).
   entry seals into discardable memory, leaving zero steady-state wait
   overhead while supporting mixed sync+async workloads on one shared cache.
 * **D19.** Expose the concurrent cache through a three-callback single-flight
-  core (`get_or_try_insert_with_buf(key, produce, use_data, alloc_buf)`) with
+  core (`get_or_try_insert_with_buf(&key, produce, use_data, alloc_buf)`) with
   simpler convenience methods (`get_or_try_insert`, `get_or_insert`,
   `get_or_try_fetch_with_buf`, `get_or_try_fetch`, `get_or_fetch`, plus
   direct read/write methods) layered on top

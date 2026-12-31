@@ -48,7 +48,7 @@ impl<C: Cache<String> + Copy> BlobStore for CachedStore<C> {
         let cache = self.cache;
         match cache
             .get_or_try_insert_with_buf(
-                format!("decoded:{id}"),
+                &format!("decoded:{id}"),
                 |alloc| async move {
                     let raw = load_raw(cache, id).await?;
                     let mut buf = alloc.alloc(raw.len())?;
@@ -90,7 +90,7 @@ impl<C: Cache<String> + Copy> BlobStore for CachedStore<C> {
 #[maybe_async]
 async fn load_raw<C: Cache<String> + Copy>(cache: C, id: u8) -> io::Result<Vec<u8>> {
     let slice = cache
-        .get_or_fetch(format!("raw:{id}"), |alloc| async move {
+        .get_or_fetch(&format!("raw:{id}"), |alloc| async move {
             let mut buf = alloc.alloc(PAYLOAD_LEN)?;
             for (i, byte) in buf.iter_mut().enumerate() {
                 *byte = id.wrapping_mul(17).wrapping_add((i % 251) as u8);
@@ -105,7 +105,7 @@ async fn load_raw<C: Cache<String> + Copy>(cache: C, id: u8) -> io::Result<Vec<u
 async fn load_chain_impl<C: Cache<String> + Copy>(cache: C, depth: u8) -> io::Result<Vec<u8>> {
     cache
         .get_or_try_insert(
-            format!("chain:{depth}"),
+            &format!("chain:{depth}"),
             |alloc| async move {
                 if depth == 0 {
                     return alloc.from_slice(&[0]);

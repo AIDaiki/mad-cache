@@ -89,10 +89,10 @@ fn load_raw(cache: impl SyncCache<String> + Copy, id: u8) -> io::Result<Vec<u8>>
     let key = format!("raw:{id}");
     let slice = if _async {
         cache
-            .get_or_fetch(key, |alloc| async move { build_raw(alloc, id) })
+            .get_or_fetch(&key, |alloc| async move { build_raw(alloc, id) })
             .await?
     } else {
-        cache.get_or_fetch(key, |alloc| build_raw(alloc, id))?
+        cache.get_or_fetch(&key, |alloc| build_raw(alloc, id))?
     };
     Ok(slice.to_vec())
 }
@@ -111,7 +111,7 @@ fn load_decoded(
     let result = if _async {
         cache
             .get_or_try_insert_with_buf(
-                key,
+                &key,
                 |alloc| async move {
                     let raw = load_raw_async(cache, id).await?;
                     decode_payload(alloc, &raw)
@@ -122,7 +122,7 @@ fn load_decoded(
             .await
     } else {
         cache.get_or_try_insert_with_buf(
-            key,
+            &key,
             |alloc| {
                 let raw = load_raw(cache, id)?;
                 decode_payload(alloc, &raw)
@@ -146,7 +146,7 @@ fn load_chain(cache: impl SyncCache<String> + Copy, depth: u8) -> io::Result<Vec
     if _async {
         cache
             .get_or_try_insert(
-                key,
+                &key,
                 |alloc| async move {
                     if depth == 0 {
                         return alloc.from_slice(&[0]);
@@ -159,7 +159,7 @@ fn load_chain(cache: impl SyncCache<String> + Copy, depth: u8) -> io::Result<Vec
             .await
     } else {
         cache.get_or_try_insert(
-            key,
+            &key,
             |alloc| {
                 if depth == 0 {
                     return alloc.from_slice(&[0]);

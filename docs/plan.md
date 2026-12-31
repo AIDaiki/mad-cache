@@ -121,9 +121,11 @@ documented in [ideas.md](ideas.md).
   research behind it (`docs/research/borrowed-keys.md`), and the Phase 4
   plan (D23). Done: "Document borrowed keys for 0.2.0 and the Phase 4 plan"
   (Id94ad47ad00ecc42ececea31d7d41c0d0b96a113cc21f350a722474a3464823a).
-- [ ] **4.2.** Borrow the key (`&K`) in the single-flight methods of the
+- [x] **4.2.** Borrow the key (`&K`) in the single-flight methods of the
   concurrent caches: `get_or_try_insert_with_buf` and the `get_or_*` helpers
-  of both sibling traits (D23).
+  of both sibling traits (D23). Done: "Borrow the key in the single-flight
+  methods of concurrent caches"
+  (I33c9f4ce4edb63328fe1ea77f1c57856a4c152492e302dec04861a9adee2bcbe).
 - [ ] **4.3.** Borrow the key in `insert`, `insert_pinned`, and
   `try_insert_with` of the concurrent caches: `&K` in the traits and `&Q` in
   the inherent methods (D23).

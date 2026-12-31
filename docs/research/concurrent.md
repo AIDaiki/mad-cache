@@ -205,16 +205,16 @@ Generic libraries using `bisync2`, `maybe-async`, `maybe-async-cfg2`, or
 All simpler cache-fill helpers are implemented as default methods on both
 sibling traits directly in terms of `get_or_try_insert_with_buf`:
 
-* `get_or_try_insert(key, produce, use_data)` — uses a default `Vec<u8>`
+* `get_or_try_insert(&key, produce, use_data)` — uses a default `Vec<u8>`
   copy buffer, returning `Result<R, E>`.
-* `get_or_insert(key, produce, use_data)` — infallible consumer with an
+* `get_or_insert(&key, produce, use_data)` — infallible consumer with an
   `io::Result` producer and default `Vec<u8>` copy buffer.
-* `get_or_try_fetch_with_buf(key, produce, alloc_buf)` — returns
+* `get_or_try_fetch_with_buf(&key, produce, alloc_buf)` — returns
   `Result<CachedSlice<Buf>, AccessError<E>>` directly without a consumer
   callback.
-* `get_or_try_fetch(key, produce)` / `get_or_fetch(key, produce)` — 1-callback
-  helpers returning `CachedSlice` (`Vec<u8>` copy buffer on discardable hits,
-  zero copy on pinned hits).
+* `get_or_try_fetch(&key, produce)` / `get_or_fetch(&key, produce)` —
+  1-callback helpers returning `CachedSlice` (`Vec<u8>` copy buffer on
+  discardable hits, zero copy on pinned hits).
 * Direct non-producing reads (`get`, `get_into`, `get_range`, `get_range_into`)
   and direct writes (`insert`, `insert_pinned`, `try_insert_with`) mirror the
   single-threaded caches while keeping all data movement outside locks.

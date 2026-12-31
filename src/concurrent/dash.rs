@@ -811,7 +811,7 @@ where
 {
     fn get_or_try_insert_with_buf<P, U, A, Buf, R, E>(
         &self,
-        key: K,
+        key: &K,
         produce: P,
         use_data: U,
         alloc_buf: A,
@@ -866,7 +866,7 @@ where
 {
     fn get_or_try_insert_with_buf<P, PFut, U, UFut, A, AFut, Buf, R, E>(
         &self,
-        key: K,
+        key: &K,
         produce: P,
         use_data: U,
         alloc_buf: A,
@@ -953,13 +953,13 @@ mod tests {
         let val = cache
             .blocking()
             .get_or_try_insert(
-                0,
+                &0,
                 |alloc| {
                     let parent = cache.blocking().get_or_try_insert(
-                        1,
+                        &1,
                         |alloc| {
                             let root = cache.blocking().get_or_try_insert(
-                                2,
+                                &2,
                                 |alloc| alloc.from_slice(b"root-data"),
                                 |s| Ok::<_, io::Error>(s.to_vec()),
                             )?;
@@ -995,7 +995,7 @@ mod tests {
                             let got = c
                                 .blocking()
                                 .get_or_insert(
-                                    key,
+                                    &key,
                                     |alloc| alloc.from_slice(&expected),
                                     |slice| slice.to_vec(),
                                 )
@@ -1030,7 +1030,7 @@ mod tests {
         let slice = crate::concurrent::tests::block_on(
             cache
                 .asynchronous()
-                .get_or_try_fetch("k".into(), |alloc| async move {
+                .get_or_try_fetch(&"k".to_string(), |alloc| async move {
                     alloc.from_slice(b"dash-async")
                 }),
         )

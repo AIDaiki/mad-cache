@@ -198,6 +198,7 @@ use mad_cache::Policy;
 use mad_cache::concurrent::{HashCache, SyncCache};
 
 let cache = Arc::new(HashCache::<String>::new(Policy::NoEviction));
+let key = "archive.cab".to_string();
 let mut scratch = Vec::new();
 
 // Full three-callback single-flight API:
@@ -207,7 +208,7 @@ let mut scratch = Vec::new();
 // 3) `alloc_buf` is called ONLY when the entry is already discardable, so
 //    callers can reuse buffers or avoid allocating on the produce/waiter path.
 let total = cache.get_or_try_insert_with_buf(
-    "archive.cab".to_string(),
+    &key,
     |alloc| {
         let mut buf = alloc.alloc(4096)?;
         buf.fill(7);
@@ -233,6 +234,9 @@ sibling traits (`SyncCache` / `blocking::Cache` and `AsyncCache` /
   to `tokio::task::spawn_blocking` with zero extra copies).
 * Direct `get`, `get_into`, `get_range`, `get_range_into`, `insert`,
   `insert_pinned`, and `try_insert_with`.
+
+The `get_or_*` methods borrow the key, as the lookups do: a hit needs no
+owned key, and a miss clones the key to store it.
 
 The callbacks above always work on a whole entry. To take a small part out of
 a large one, such as one file of an unpacked solid archive, use a range read
