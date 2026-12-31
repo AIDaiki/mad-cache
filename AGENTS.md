@@ -45,7 +45,7 @@ discardable-memory primitives on macOS and Windows. Priorities, in order:
 | `docs/ideas.md`                      | Design decisions, open questions, and ideas       |
 | `docs/plan.md`                       | Ordered development plan                          |
 | `docs/research/eviction.md`          | Eviction strategy research behind D8 and D9       |
-| `docs/research/concurrent.md`        | Concurrent sync/async cache research (D17–D20)    |
+| `docs/research/concurrent.md`        | Concurrent sync/async cache research (D17–D22)    |
 | `docs/research/macos-backends.md`    | macOS 50-round `madvise` vs Mach benchmarks (D12) |
 | `docs/research/windows-backends.md`  | Windows 50-round `MEM_RESET` vs offer benchmarks (D13) |
 | `docs/research/overcommit-256gib.md` | 256 GiB oversubscription test results (D10)       |

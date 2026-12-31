@@ -104,6 +104,14 @@ documented in [ideas.md](ideas.md).
   update `README.md`, `CHANGELOG.md`, and `AGENTS.md`. Done: "Add recursive
   sync+async archive example and document concurrent caches"
   (I430c9cf3b8af673b7fe75d57f5574866ea3b3f098d629f63f74b1d5b5f5b1d3f).
+- [x] **3.8.** Add single-flight range reads (`get_range_into_or_try_insert`,
+  `get_range_into_or_insert`, and `RangeError`) to both sibling traits and
+  all concurrent caches, so that a hit copies and verifies only the pages of
+  the requested range (D22). Done: "Add single-flight range reads to
+  concurrent caches"
+  (I3efcfecb8f0039ccc9faed17fe3e35efe64118eecdab04c1f99ed4b13b34c57d).
+- [ ] **3.9.** Take files and CAB archives out of their cached containers
+  with range reads in the recursive archive example (D22).
 
 ## Revisions
 
@@ -114,3 +122,4 @@ documented in [ideas.md](ideas.md).
   `src/sys/madvise.rs` plus dual macOS and Windows backends selectable by
   submodule and feature flag).
 * 2026-12-29: added Phase 3 for multithreaded and async caches (D17–D20).
+* 2026-12-31: added steps 3.8 and 3.9 for single-flight range reads (D22).

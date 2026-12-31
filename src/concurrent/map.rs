@@ -33,8 +33,9 @@ use std::sync::{Arc, Mutex, Weak};
 
 use super::flight::{
     AccessError, ActiveEntry, Allocator, CachedSlice, LookupOutcome, MapBackend, PinnedBuf,
-    ReadLookup, SealTarget, get_async, get_into_async, get_into_sync, get_range_async,
-    get_range_into_async, get_range_into_sync, get_range_sync, get_sync, run_async, run_sync,
+    RangeError, ReadLookup, SealTarget, get_async, get_into_async, get_into_sync, get_range_async,
+    get_range_into_async, get_range_into_sync, get_range_sync, get_sync, run_async,
+    run_range_async, run_range_sync, run_sync,
 };
 use super::traits::{AsyncCache, ConcurrentCache, SyncCache, asynchronous, blocking};
 use crate::evict::{Evictor, Handle, Policy, entry_cost};
@@ -823,6 +824,33 @@ where
     }
 }
 
+#[cfg(test)]
+impl<K, S> HashCache<K, S, crate::sys::Madvise>
+where
+    K: Eq + Hash + Clone + Send + Sync + 'static,
+    S: BuildHasher + Send + Sync + 'static,
+{
+    pub(crate) fn force_discard_page<Q>(&self, key: &Q, page_index: usize) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        let data = {
+            let guard = self.core.state.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.map.get(key) {
+                Some(MapEntry::Discardable { data, .. }) => Some(Arc::clone(data)),
+                _ => None,
+            }
+        };
+        if let Some(d) = data {
+            d.force_discard_page(page_index);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 impl<K, S, B> ConcurrentCache<K> for HashCache<K, S, B>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
@@ -894,6 +922,19 @@ where
         run_sync(&self.core, key, produce, use_data, alloc_buf)
     }
 
+    fn get_range_into_or_try_insert<P, E>(
+        &self,
+        key: &K,
+        offset: usize,
+        dst: &mut [u8],
+        produce: P,
+    ) -> Result<(), RangeError<E>>
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> Result<PinnedBuf<Self::Backend>, E>,
+    {
+        run_range_sync(&self.core, key, offset, dst, produce)
+    }
+
     fn get(&self, key: &K) -> Option<Vec<u8>> {
         get_sync(&self.core, key)
     }
@@ -939,6 +980,21 @@ where
         E: Send,
     {
         run_async(&self.core, key, produce, use_data, alloc_buf)
+    }
+
+    fn get_range_into_or_try_insert<P, PFut, E>(
+        &self,
+        key: &K,
+        offset: usize,
+        dst: &mut [u8],
+        produce: P,
+    ) -> impl Future<Output = Result<(), RangeError<E>>> + Send
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+        PFut: Future<Output = Result<PinnedBuf<Self::Backend>, E>> + Send,
+        E: Send,
+    {
+        run_range_async(&self.core, key, offset, dst, produce)
     }
 
     fn get(&self, key: &K) -> impl Future<Output = Option<Vec<u8>>> + Send {
@@ -1207,6 +1263,19 @@ where
         run_sync(&self.core, key, produce, use_data, alloc_buf)
     }
 
+    fn get_range_into_or_try_insert<P, E>(
+        &self,
+        key: &K,
+        offset: usize,
+        dst: &mut [u8],
+        produce: P,
+    ) -> Result<(), RangeError<E>>
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> Result<PinnedBuf<Self::Backend>, E>,
+    {
+        run_range_sync(&self.core, key, offset, dst, produce)
+    }
+
     fn get(&self, key: &K) -> Option<Vec<u8>> {
         get_sync(&self.core, key)
     }
@@ -1251,6 +1320,21 @@ where
         E: Send,
     {
         run_async(&self.core, key, produce, use_data, alloc_buf)
+    }
+
+    fn get_range_into_or_try_insert<P, PFut, E>(
+        &self,
+        key: &K,
+        offset: usize,
+        dst: &mut [u8],
+        produce: P,
+    ) -> impl Future<Output = Result<(), RangeError<E>>> + Send
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+        PFut: Future<Output = Result<PinnedBuf<Self::Backend>, E>> + Send,
+        E: Send,
+    {
+        run_range_async(&self.core, key, offset, dst, produce)
     }
 
     fn get(&self, key: &K) -> impl Future<Output = Option<Vec<u8>>> + Send {

@@ -211,15 +211,29 @@ planned in [plan.md](plan.md).
   bounded policies.
 * **D21.** Document dependency cycles between keys instead of detecting them
   ([research/concurrent.md](research/concurrent.md)). Single-flight makes a
-  `get_or_*` caller wait while another caller's `produce` for the same key
-  runs, so a `produce` that waits, directly or through other keys, for its
-  own key never returns: on one thread (`A` requests `A`) or across threads
-  (`X` requests `Y` while `Y` requests `X`). Detection would need a wait-for
-  graph spanning threads and async tasks, maintained on every wait, so
-  keeping key dependencies acyclic is left to the caller. Only a running
-  `produce` makes other callers wait: non-producing reads report a miss
-  instead, `use_data` and `alloc_buf` run once the data is available, and a
-  failed, panicking, or cancelled `produce` wakes its waiters.
+  `get_or_*` or `get_range_into_or_*` caller wait while another caller's
+  `produce` for the same key runs, so a `produce` that waits, directly or
+  through other keys, for its own key never returns: on one thread (`A`
+  requests `A`) or across threads (`X` requests `Y` while `Y` requests `X`).
+  Detection would need a wait-for graph spanning threads and async tasks,
+  maintained on every wait, so keeping key dependencies acyclic is left to
+  the caller. Only a running `produce` makes other callers wait:
+  non-producing reads report a miss instead, `use_data` and `alloc_buf` run
+  once the data is available, and a failed, panicking, or cancelled `produce`
+  wakes its waiters.
+* **D22.** Add single-flight range reads (`get_range_into_or_try_insert` and
+  `get_range_into_or_insert` on both sibling traits) next to the
+  three-callback core ([research/concurrent.md](research/concurrent.md)). The
+  callbacks of D19 hand `use_data` a whole entry, and since discardable
+  memory is never lent out as a slice, a hit has to copy all of it. That
+  gives up D6 in the case this cache is built for: taking one small file out
+  of a large unpacked solid archive. A range read copies and verifies only
+  the pages of the requested range on a hit. On a miss, or when a page of the
+  range was reclaimed, it joins the same single flight as D19 and copies the
+  range from the pinned mapping. It is a second entry point into the engine
+  rather than a helper over the three callbacks, which cannot express a
+  partial copy. The key is borrowed, as in `get_range_into`, so that a hit
+  clones nothing.
 
 ## Open questions
 

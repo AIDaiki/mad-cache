@@ -191,6 +191,68 @@ impl<E: std::error::Error + 'static> std::error::Error for AccessError<E> {
     }
 }
 
+/// Error returned by the single-flight range reads
+/// (`get_range_into_or_try_insert` of [`SyncCache`] and [`AsyncCache`]).
+///
+/// [`SyncCache`]: super::SyncCache
+/// [`AsyncCache`]: super::AsyncCache
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RangeError<E> {
+    /// Error returned by the `produce` callback.
+    Callback(E),
+    /// The requested range exceeds the cached slice.
+    OutOfBounds(OutOfBounds),
+}
+
+impl<E> RangeError<E> {
+    /// Extracts the inner callback error, returning `None` for
+    /// [`RangeError::OutOfBounds`].
+    pub fn into_callback(self) -> Option<E> {
+        match self {
+            Self::Callback(err) => Some(err),
+            Self::OutOfBounds(_) => None,
+        }
+    }
+}
+
+impl<E> From<OutOfBounds> for RangeError<E> {
+    fn from(err: OutOfBounds) -> Self {
+        Self::OutOfBounds(err)
+    }
+}
+
+impl<E: fmt::Display> fmt::Display for RangeError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Callback(err) => fmt::Display::fmt(err, f),
+            Self::OutOfBounds(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+// Both variants display their inner error, so `source` continues with the
+// inner error's own source instead of repeating that error.
+impl<E: std::error::Error + 'static> std::error::Error for RangeError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Callback(err) => err.source(),
+            Self::OutOfBounds(_) => None,
+        }
+    }
+}
+
+/// Reports a range that exceeds the cached slice as
+/// [`io::ErrorKind::UnexpectedEof`], with the [`OutOfBounds`] details as the
+/// inner error.
+impl From<RangeError<io::Error>> for io::Error {
+    fn from(err: RangeError<io::Error>) -> Self {
+        match err {
+            RangeError::Callback(err) => err,
+            RangeError::OutOfBounds(err) => io::Error::new(io::ErrorKind::UnexpectedEof, err),
+        }
+    }
+}
+
 /// Type-erased release handle for an [`ActiveEntry`], obtained by unsized
 /// coercion from an existing `Arc<ActiveEntry<B, S>>` with zero allocation.
 pub(crate) trait ActiveHolder: Send + Sync {
@@ -1100,6 +1162,93 @@ where
 
         table.remove_reclaimed(&key, entry_id);
         reused_buf = Some(buf);
+    }
+}
+
+/// Synchronous single-flight range read.
+///
+/// Copies `slice[offset..offset + dst.len()]` for `key` into `dst`. A hit on
+/// discardable memory copies and verifies only the pages of that range. A
+/// miss, or a range whose pages were reclaimed, runs `produce` for the whole
+/// slice (or waits for the caller that already does) and copies the range
+/// from the pinned mapping, which is sealed when its last lease drops.
+///
+/// The key is borrowed, so a hit neither needs nor clones an owned key.
+pub(crate) fn run_range_sync<T, K, B, P, E>(
+    table: &T,
+    key: &K,
+    offset: usize,
+    dst: &mut [u8],
+    produce: P,
+) -> Result<(), RangeError<E>>
+where
+    T: MapBackend<K, B> + ?Sized,
+    B: Backend + 'static,
+    P: FnOnce(Allocator<B>) -> Result<PinnedBuf<B>, E>,
+{
+    loop {
+        let (shared, id, handle) = match table.lookup_or_start(key) {
+            LookupOutcome::Produce(guard) => {
+                let buf = produce(Allocator::new()).map_err(RangeError::Callback)?;
+                let lease = guard.complete(buf);
+                copy_pinned_range(lease.as_slice(), offset, dst)?;
+                return Ok(());
+            }
+            LookupOutcome::Active(active) => match active.attach_sync() {
+                AttachOutcome::Pinned(lease) => {
+                    copy_pinned_range(lease.as_slice(), offset, dst)?;
+                    return Ok(());
+                }
+                AttachOutcome::Sealed { id, data } => (data, id, None),
+                AttachOutcome::Retry => continue,
+            },
+            LookupOutcome::Discardable { id, handle, data } => (data, id, Some(handle)),
+        };
+        if read_discardable_range(table, key, id, handle, &shared, offset, dst)? {
+            return Ok(());
+        }
+    }
+}
+
+/// Asynchronous sibling of [`run_range_sync`].
+pub(crate) async fn run_range_async<T, K, B, P, PFut, E>(
+    table: &T,
+    key: &K,
+    offset: usize,
+    dst: &mut [u8],
+    produce: P,
+) -> Result<(), RangeError<E>>
+where
+    T: MapBackend<K, B> + ?Sized,
+    K: Sync,
+    B: Backend + 'static,
+    P: FnOnce(Allocator<B>) -> PFut + Send,
+    PFut: Future<Output = Result<PinnedBuf<B>, E>> + Send,
+    E: Send,
+{
+    loop {
+        let (shared, id, handle) = match table.lookup_or_start(key) {
+            LookupOutcome::Produce(guard) => {
+                let buf = produce(Allocator::new())
+                    .await
+                    .map_err(RangeError::Callback)?;
+                let lease = guard.complete(buf);
+                copy_pinned_range(lease.as_slice(), offset, dst)?;
+                return Ok(());
+            }
+            LookupOutcome::Active(active) => match active.attach_async().await {
+                AttachOutcome::Pinned(lease) => {
+                    copy_pinned_range(lease.as_slice(), offset, dst)?;
+                    return Ok(());
+                }
+                AttachOutcome::Sealed { id, data } => (data, id, None),
+                AttachOutcome::Retry => continue,
+            },
+            LookupOutcome::Discardable { id, handle, data } => (data, id, Some(handle)),
+        };
+        if read_discardable_range(table, key, id, handle, &shared, offset, dst)? {
+            return Ok(());
+        }
     }
 }
 

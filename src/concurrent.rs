@@ -30,6 +30,15 @@
 //! — enable sync/async-generic code with `bisync2`, `async-generic`,
 //! `maybe-async`, and `maybe-async-cfg2`.
 //!
+//! Two kinds of access share one single-flight engine. The callback-based
+//! methods ([`SyncCache::get_or_try_insert_with_buf`] and the `get_or_*`
+//! helpers built on it) hand a whole entry to the caller, without a copy while
+//! the entry is freshly produced. The range reads
+//! ([`SyncCache::get_range_into_or_insert`] and its siblings) copy a part of
+//! an entry into the caller's slice and, on a hit, touch only the pages of
+//! that part, which suits taking one small file out of a large unpacked
+//! archive.
+//!
 //! # Example
 //!
 //! ```
@@ -61,9 +70,10 @@
 //! so on.
 //!
 //! Waiting for another caller's result is still a dependency between keys.
-//! The `get_or_*` methods of [`SyncCache`] and [`AsyncCache`] wait while
-//! another caller's `produce` for the same key is running, so that all
-//! callers share one result. Such waits must not form a cycle:
+//! The `get_or_*` and `get_range_into_or_*` methods of [`SyncCache`] and
+//! [`AsyncCache`] wait while another caller's `produce` for the same key is
+//! running, so that all callers share one result. Such waits must not form a
+//! cycle:
 //!
 //! * `produce` for key `A` that requests `A` again waits for itself.
 //! * If `produce` for `X` requests `Y` while another thread's `produce` for
@@ -104,12 +114,13 @@ mod traits;
 
 #[cfg(feature = "dashmap")]
 pub use dash::DashCache;
-pub use flight::{AccessError, Allocator, CachedSlice, PinnedBuf};
+pub use flight::{AccessError, Allocator, CachedSlice, PinnedBuf, RangeError};
 pub use map::{BTreeCache, HashCache};
 pub use traits::{AsyncCache, ConcurrentCache, SyncCache, asynchronous, blocking};
 
 #[cfg(test)]
 mod tests {
+    use std::collections::hash_map::RandomState;
     use std::future::Future;
     use std::io;
     use std::pin::Pin;
@@ -119,7 +130,8 @@ mod tests {
     use std::thread;
 
     use super::*;
-    use crate::{Limits, Policy};
+    use crate::sys::Madvise;
+    use crate::{Limits, OutOfBounds, Policy};
 
     /// Minimal zero-dependency single-future executor for testing `AsyncCache`
     /// across threads without external async runtime crates.
@@ -1138,5 +1150,371 @@ mod tests {
         .unwrap();
         assert_eq!(&*s2, b"abc");
         cache.check_invariants();
+    }
+
+    #[test]
+    fn range_reads_copy_only_the_requested_pages_and_regenerate_on_reclaim() {
+        let ps = <Madvise as crate::sys::sealed::Storage>::mapped_len_for(1).unwrap();
+        let len = ps * 3 + 10;
+        let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let cache = HashCache::<&str, RandomState, Madvise>::new(Policy::NoEviction);
+        let produced = AtomicUsize::new(0);
+        let read = |offset: usize, dst: &mut [u8]| {
+            cache
+                .blocking()
+                .get_range_into_or_insert(&"solid", offset, dst, |alloc| {
+                    produced.fetch_add(1, Ordering::SeqCst);
+                    alloc.from_slice(&payload)
+                })
+        };
+        let mut buf = [0u8; 16];
+
+        // A miss produces the whole slice once and caches it.
+        read(ps + 5, &mut buf).unwrap();
+        assert_eq!(buf, payload[ps + 5..ps + 21]);
+        assert_eq!(produced.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.slice_len("solid"), Some(len));
+
+        // Hits copy from discardable memory without producing, including
+        // across a page boundary and an empty read at the very end.
+        read(ps * 2 - 8, &mut buf).unwrap();
+        assert_eq!(buf, payload[ps * 2 - 8..ps * 2 + 8]);
+        read(len, &mut []).unwrap();
+        assert_eq!(produced.load(Ordering::SeqCst), 1);
+
+        // Only the pages of the range are verified: losing page 0 does not
+        // affect a read of pages 1 and 2.
+        assert!(cache.force_discard_page("solid", 0));
+        read(ps * 2 - 8, &mut buf).unwrap();
+        assert_eq!(buf, payload[ps * 2 - 8..ps * 2 + 8]);
+        assert_eq!(produced.load(Ordering::SeqCst), 1);
+
+        // A range that touches the reclaimed page regenerates the whole slice.
+        read(ps - 8, &mut buf).unwrap();
+        assert_eq!(buf, payload[ps - 8..ps + 8]);
+        assert_eq!(produced.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            cache.blocking().get(&"solid").as_deref(),
+            Some(payload.as_slice())
+        );
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn range_reads_report_out_of_bounds_and_producer_errors() {
+        let cache = HashCache::<&str>::new(Policy::NoEviction);
+        let sync = cache.blocking();
+        let mut buf = [0u8; 4];
+
+        // A failed `produce` caches nothing, so the next caller produces.
+        assert_eq!(
+            sync.get_range_into_or_try_insert(&"k", 0, &mut buf, |_| Err("corrupt")),
+            Err(RangeError::Callback("corrupt"))
+        );
+        assert!(!cache.contains_key(&"k"));
+
+        // The range is checked against the slice that `produce` returns, and
+        // that slice is cached even if the range does not fit.
+        let out_of_bounds = OutOfBounds {
+            offset: 8,
+            len: 4,
+            slice_len: 10,
+        };
+        let err = sync
+            .get_range_into_or_try_insert(&"k", 8, &mut buf, |alloc| {
+                alloc.from_slice(b"0123456789")
+            })
+            .unwrap_err();
+        assert!(matches!(err, RangeError::OutOfBounds(oob) if oob == out_of_bounds));
+        assert_eq!(cache.slice_len(&"k"), Some(10));
+
+        // The same range fails on a hit without calling `produce`, as does an
+        // offset whose end overflows. A range that fits still hits.
+        let cached = |_| -> io::Result<PinnedBuf> { unreachable!("cached") };
+        let err = sync
+            .get_range_into_or_try_insert(&"k", 8, &mut buf, cached)
+            .unwrap_err();
+        assert!(matches!(err, RangeError::OutOfBounds(oob) if oob == out_of_bounds));
+        assert!(matches!(
+            sync.get_range_into_or_try_insert(&"k", usize::MAX, &mut buf, cached),
+            Err(RangeError::OutOfBounds(_))
+        ));
+        sync.get_range_into_or_try_insert(&"k", 6, &mut buf, cached)
+            .unwrap();
+        assert_eq!(&buf, b"6789");
+
+        // The `io::Result` variant reports the range as `UnexpectedEof` and
+        // passes producer errors through.
+        let err = sync
+            .get_range_into_or_insert(&"k", 8, &mut buf, cached)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            err.get_ref().and_then(|e| e.downcast_ref::<OutOfBounds>()),
+            Some(&out_of_bounds)
+        );
+        let err = sync
+            .get_range_into_or_insert(&"other", 0, &mut buf, |_| {
+                Err(io::Error::new(io::ErrorKind::NotFound, "no such disk"))
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!cache.contains_key(&"other"));
+
+        // `RangeError` displays its inner error and does not repeat it as
+        // its source.
+        let range_err = RangeError::<io::Error>::from(out_of_bounds);
+        assert_eq!(range_err.to_string(), out_of_bounds.to_string());
+        assert!(std::error::Error::source(&range_err).is_none());
+        assert!(range_err.into_callback().is_none());
+        let callback_err = RangeError::Callback(io::Error::other("no such disk"));
+        assert_eq!(callback_err.to_string(), "no such disk");
+        assert!(std::error::Error::source(&callback_err).is_none());
+        assert!(callback_err.into_callback().is_some());
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn range_reads_share_one_production_with_other_waiters() {
+        let cache = HashCache::<&str>::new(Policy::NoEviction);
+        let payload: Vec<u8> = (0..8192usize).map(|i| (i % 251) as u8).collect();
+        let produced = AtomicUsize::new(0);
+        let started = Barrier::new(2);
+        let release = Barrier::new(2);
+        {
+            let (cache, payload, produced) = (&cache, &payload, &produced);
+            let (started, release) = (&started, &release);
+            thread::scope(|s| {
+                // A range read misses and unpacks the whole "archive".
+                s.spawn(move || {
+                    let mut head = [0u8; 4];
+                    cache
+                        .blocking()
+                        .get_range_into_or_insert(&"solid", 0, &mut head, |alloc| {
+                            produced.fetch_add(1, Ordering::SeqCst);
+                            started.wait();
+                            release.wait();
+                            alloc.from_slice(payload)
+                        })
+                        .unwrap();
+                    assert_eq!(head, payload[..4]);
+                });
+                started.wait();
+
+                // A blocking range read, an async range read, and a
+                // callback-based read all wait for that one production.
+                let sync_reader = s.spawn(move || {
+                    let mut dst = [0u8; 16];
+                    cache
+                        .blocking()
+                        .get_range_into_or_insert(&"solid", 2000, &mut dst, |_| {
+                            unreachable!("single flight")
+                        })
+                        .unwrap();
+                    dst
+                });
+                let async_reader = s.spawn(move || {
+                    let mut dst = [0u8; 16];
+                    block_on(assert_send_future(
+                        cache.asynchronous().get_range_into_or_insert(
+                            &"solid",
+                            4000,
+                            &mut dst,
+                            |_| async move { unreachable!("single flight") },
+                        ),
+                    ))
+                    .unwrap();
+                    dst
+                });
+                let whole_reader = s.spawn(move || {
+                    cache
+                        .blocking()
+                        .get_or_insert(
+                            "solid",
+                            |_| unreachable!("single flight"),
+                            |data| {
+                                assert!(data.is_pinned());
+                                data.len()
+                            },
+                        )
+                        .unwrap()
+                });
+                while cache.active_holders("solid") < 4 {
+                    thread::yield_now();
+                }
+                release.wait();
+                assert_eq!(sync_reader.join().unwrap(), payload[2000..2016]);
+                assert_eq!(async_reader.join().unwrap(), payload[4000..4016]);
+                assert_eq!(whole_reader.join().unwrap(), payload.len());
+            });
+        }
+        assert_eq!(produced.load(Ordering::SeqCst), 1);
+        assert!(cache.contains_key("solid"));
+
+        // Dropping an async range read in mid-production leaves nothing
+        // behind, so the next caller produces the key itself.
+        let gate = Gate::new();
+        let ac = cache.asynchronous();
+        let mut dst = [0u8; 4];
+        let mut cancelled = Box::pin(ac.get_range_into_or_insert(&"cancel", 0, &mut dst, {
+            let opened = gate.wait();
+            move |alloc| async move {
+                opened.await;
+                alloc.from_slice(b"never")
+            }
+        }));
+        let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&flag));
+        assert!(
+            cancelled
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert_eq!(cache.active_holders("cancel"), 1);
+        drop(cancelled);
+        assert_eq!(cache.active_holders("cancel"), 0);
+        block_on(
+            ac.get_range_into_or_insert(&"cancel", 1, &mut dst, |alloc| async move {
+                alloc.from_slice(b"again")
+            }),
+        )
+        .unwrap();
+        assert_eq!(&dst, b"gain");
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn range_reads_mirror_across_sibling_traits_and_wrappers() {
+        // The same code for `blocking::Cache` and `asynchronous::Cache`, as
+        // bisync2 / maybe-async generate it.
+        fn read_sync<C: blocking::Cache<String>>(cache: &C, offset: usize) -> io::Result<[u8; 4]> {
+            let mut dst = [0u8; 4];
+            cache.get_range_into_or_insert(&String::from("k"), offset, &mut dst, |alloc| {
+                alloc.from_slice(b"0123456789")
+            })?;
+            Ok(dst)
+        }
+
+        async fn read_async<C: asynchronous::Cache<String>>(
+            cache: &C,
+            offset: usize,
+        ) -> io::Result<[u8; 4]> {
+            let mut dst = [0u8; 4];
+            cache
+                .get_range_into_or_insert(
+                    &String::from("k"),
+                    offset,
+                    &mut dst,
+                    |alloc| async move { alloc.from_slice(b"0123456789") },
+                )
+                .await?;
+            Ok(dst)
+        }
+
+        // The `io::Result` variant asks no more of the key than the trait
+        // does: its future is `Send` without a `K: Sync` bound.
+        fn read_any_key<K, C: asynchronous::Cache<K>>(
+            cache: &C,
+            key: &K,
+            dst: &mut [u8],
+        ) -> impl Future<Output = io::Result<()>> + Send {
+            cache.get_range_into_or_insert(key, 8, dst, |alloc| async move {
+                alloc.from_slice(b"0123456789")
+            })
+        }
+
+        let hash = Arc::new(HashCache::<String>::new(Policy::Sieve(Limits::entries(4))));
+        let mut tail = [0u8; 2];
+        block_on(read_any_key(&hash, &String::from("k"), &mut tail)).unwrap();
+        assert_eq!(&tail, b"89");
+        assert_eq!(&read_sync(&hash, 0).unwrap(), b"0123");
+        assert_eq!(&read_sync(&hash.blocking(), 3).unwrap(), b"3456");
+        assert_eq!(&read_sync(&&*hash, 6).unwrap(), b"6789");
+        assert_eq!(&block_on(read_async(&hash, 1)).unwrap(), b"1234");
+        assert_eq!(
+            &block_on(read_async(&hash.asynchronous(), 2)).unwrap(),
+            b"2345"
+        );
+        assert_eq!(&block_on(read_async(&&*hash, 5)).unwrap(), b"5678");
+        assert_eq!(
+            read_sync(&hash, 7).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            block_on(read_async(&hash, 7)).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        hash.check_invariants();
+
+        let tree = BTreeCache::<String>::new(Policy::Lru(Limits::entries(4)));
+        assert_eq!(&read_sync(&tree, 4).unwrap(), b"4567");
+        assert_eq!(&block_on(read_async(&tree, 6)).unwrap(), b"6789");
+        tree.check_invariants();
+    }
+
+    #[test]
+    fn range_reads_count_as_hits_borrow_keys_and_deliver_oversized_entries() {
+        // A range hit refreshes the entry for the eviction policy: without it,
+        // key 1 would be the least recently used one and get evicted.
+        let lru = HashCache::<u32>::new(Policy::Lru(Limits::entries(2)));
+        let mut byte = [0u8; 1];
+        for key in [1u32, 2] {
+            lru.blocking()
+                .get_range_into_or_insert(&key, 0, &mut byte, |alloc| {
+                    alloc.from_slice(&[key as u8])
+                })
+                .unwrap();
+        }
+        lru.blocking()
+            .get_range_into_or_insert(&1, 0, &mut byte, |_| unreachable!("cached"))
+            .unwrap();
+        assert_eq!(byte, [1]);
+        lru.blocking()
+            .get_range_into_or_insert(&3, 0, &mut byte, |alloc| alloc.from_slice(&[3]))
+            .unwrap();
+        assert!(lru.contains_key(&1));
+        assert!(!lru.contains_key(&2));
+        assert!(lru.contains_key(&3));
+        lru.check_invariants();
+
+        // The key is borrowed: a miss clones it to store it, a hit does not.
+        static CLONES: AtomicUsize = AtomicUsize::new(0);
+        #[derive(PartialEq, Eq, Hash)]
+        struct CountedKey(u32);
+        impl Clone for CountedKey {
+            fn clone(&self) -> Self {
+                CLONES.fetch_add(1, Ordering::SeqCst);
+                Self(self.0)
+            }
+        }
+        let counted = HashCache::<CountedKey>::new(Policy::Lru(Limits::entries(2)));
+        let key = CountedKey(1);
+        counted
+            .blocking()
+            .get_range_into_or_insert(&key, 0, &mut byte, |alloc| alloc.from_slice(&[5]))
+            .unwrap();
+        let clones_on_miss = CLONES.load(Ordering::SeqCst);
+        assert!(clones_on_miss > 0);
+        counted
+            .blocking()
+            .get_range_into_or_insert(&key, 0, &mut byte, |_| unreachable!("cached"))
+            .unwrap();
+        assert_eq!(byte, [5]);
+        assert_eq!(CLONES.load(Ordering::SeqCst), clones_on_miss);
+        counted.check_invariants();
+
+        // An entry too large for the policy is still delivered, just not kept.
+        let ps = <crate::DefaultBackend as crate::sys::sealed::Storage>::mapped_len_for(1).unwrap();
+        let small = BTreeCache::<u32>::new(Policy::Lru(Limits::bytes(ps)));
+        let oversized = vec![9u8; ps + 1];
+        let mut tail = [0u8; 2];
+        small
+            .blocking()
+            .get_range_into_or_insert(&7, ps - 1, &mut tail, |alloc| alloc.from_slice(&oversized))
+            .unwrap();
+        assert_eq!(tail, [9, 9]);
+        assert!(!small.contains_key(&7));
+        small.check_invariants();
     }
 }

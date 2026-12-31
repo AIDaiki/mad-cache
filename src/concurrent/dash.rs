@@ -42,8 +42,9 @@ use dashmap::mapref::entry::Entry as DashMapEntry;
 
 use super::flight::{
     AccessError, ActiveEntry, Allocator, CachedSlice, LookupOutcome, MapBackend, PinnedBuf,
-    ReadLookup, SealTarget, get_async, get_into_async, get_into_sync, get_range_async,
-    get_range_into_async, get_range_into_sync, get_range_sync, get_sync, run_async, run_sync,
+    RangeError, ReadLookup, SealTarget, get_async, get_into_async, get_into_sync, get_range_async,
+    get_range_into_async, get_range_into_sync, get_range_sync, get_sync, run_async,
+    run_range_async, run_range_sync, run_sync,
 };
 use super::traits::{AsyncCache, ConcurrentCache, SyncCache, asynchronous, blocking};
 use crate::evict::{Evictor, Handle, Policy, entry_cost};
@@ -824,6 +825,19 @@ where
         run_sync(&self.table, key, produce, use_data, alloc_buf)
     }
 
+    fn get_range_into_or_try_insert<P, E>(
+        &self,
+        key: &K,
+        offset: usize,
+        dst: &mut [u8],
+        produce: P,
+    ) -> Result<(), RangeError<E>>
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> Result<PinnedBuf<Self::Backend>, E>,
+    {
+        run_range_sync(&self.table, key, offset, dst, produce)
+    }
+
     fn get(&self, key: &K) -> Option<Vec<u8>> {
         get_sync(&self.table, key)
     }
@@ -869,6 +883,21 @@ where
         E: Send,
     {
         run_async(&self.table, key, produce, use_data, alloc_buf)
+    }
+
+    fn get_range_into_or_try_insert<P, PFut, E>(
+        &self,
+        key: &K,
+        offset: usize,
+        dst: &mut [u8],
+        produce: P,
+    ) -> impl Future<Output = Result<(), RangeError<E>>> + Send
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+        PFut: Future<Output = Result<PinnedBuf<Self::Backend>, E>> + Send,
+        E: Send,
+    {
+        run_range_async(&self.table, key, offset, dst, produce)
     }
 
     fn get(&self, key: &K) -> impl Future<Output = Option<Vec<u8>>> + Send {
@@ -1019,6 +1048,43 @@ mod tests {
             None
         );
         assert!(cache.is_empty());
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn dash_cache_range_reads_produce_once_and_recover_from_reclamation() {
+        let cache = DashCache::<String>::new(Policy::Sieve(Limits::entries(4)));
+        let key = String::from("solid");
+        let payload: Vec<u8> = (0..10_000usize).map(|i| (i % 251) as u8).collect();
+        let mut dst = [0u8; 8];
+
+        cache
+            .blocking()
+            .get_range_into_or_insert(&key, 9_000, &mut dst, |alloc| alloc.from_slice(&payload))
+            .unwrap();
+        assert_eq!(dst, payload[9_000..9_008]);
+        crate::concurrent::tests::block_on(cache.asynchronous().get_range_into_or_insert(
+            &key,
+            100,
+            &mut dst,
+            |_| async move { unreachable!("cached") },
+        ))
+        .unwrap();
+        assert_eq!(dst, payload[100..108]);
+
+        // The read notices reclaimed memory and produces the slice again.
+        assert!(cache.force_discard("solid"));
+        let mut produced = false;
+        cache
+            .blocking()
+            .get_range_into_or_insert(&key, 5_000, &mut dst, |alloc| {
+                produced = true;
+                alloc.from_slice(&payload)
+            })
+            .unwrap();
+        assert!(produced);
+        assert_eq!(dst, payload[5_000..5_008]);
+        assert_eq!(cache.len(), 1);
         cache.check_invariants();
     }
 }

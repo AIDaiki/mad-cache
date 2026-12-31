@@ -1,9 +1,9 @@
 # Concurrent Cache Design Research
 
-Research behind decisions D17–D21 in [../ideas.md](../ideas.md), conducted on
+Research behind decisions D17–D22 in [../ideas.md](../ideas.md), conducted on
 2026-12-29 to design a multithreading- and async-aware interface for
-`mad-cache`. The analysis of dependency cycles between keys (D21) was added on
-2026-12-31.
+`mad-cache`. The analysis of dependency cycles between keys (D21) and the
+range reads (D22) were added on 2026-12-31.
 
 ## Problem constraints
 
@@ -113,8 +113,9 @@ coalescing is itself a wait.
 
 Only two of the states above make a caller wait:
 
-* `Producing`: `get_or_*` callers wait until the producer's `produce` returns
-  or fails. `produce` is user code and can take arbitrarily long.
+* `Producing`: single-flight callers (`get_or_*` and `get_range_into_or_*`)
+  wait until the producer's `produce` returns or fails. `produce` is user
+  code and can take arbitrarily long.
 * `Sealing`: callers wait for the sentinel scan, the OS advisory call, and a
   metadata update. No callback runs, so this wait is short and bounded.
 
@@ -217,6 +218,49 @@ sibling traits directly in terms of `get_or_try_insert_with_buf`:
 * Direct non-producing reads (`get`, `get_into`, `get_range`, `get_range_into`)
   and direct writes (`insert`, `insert_pinned`, `try_insert_with`) mirror the
   single-threaded caches while keeping all data movement outside locks.
+
+## Range reads with production on a miss
+
+The three-callback protocol always works on a whole entry. That is the right
+shape for a consumer that needs all of it, such as unpacking a downloaded
+archive, and it costs nothing while the entry is pinned. On a hit in
+discardable memory it is expensive: discardable pages are never lent out as a
+slice, so `alloc_buf` must provide room for the whole entry and the cache
+copies and verifies every page of it.
+
+The workload this cache targets often needs far less. Installing one
+10–100 KiB file out of a solid archive that unpacks to 10–100 MiB would copy
+the whole unpacked stream to use a thousandth of it. The single-threaded
+caches avoid this with `get_range_into`, which touches only the pages of the
+requested range (D6). The concurrent caches have the same non-producing
+`get_range_into`, but pairing it with a separate insert on a miss gives up
+single-flight coalescing: every thread that misses unpacks the archive
+itself.
+
+**Decision (D22):** Add `get_range_into_or_try_insert(&key, offset, dst,
+produce)` to both sibling traits, with an `io::Result` variant
+`get_range_into_or_insert`:
+
+* On a hit in discardable memory, copy `slice[offset..offset + dst.len()]`
+  into `dst` and verify only the pages of that range. Other pages of the
+  entry may be gone without anyone noticing or caring.
+* On a miss, or when a page of the range was reclaimed (the entry is then
+  dropped), join the single flight for the key: one caller runs `produce`
+  for the whole slice, and it and every waiter copy their ranges from the
+  pinned mapping before the last of them seals it.
+* A range that exceeds the slice is `RangeError::OutOfBounds`. A slice that
+  this call produced stays cached. The `io::Result` variant reports it as
+  `UnexpectedEof`, like `read_exact_at` past the end of a file.
+* The key is borrowed, as in `get_range_into`. These reads are mostly hits,
+  and a hit should not have to build or clone an owned key (a `String`, say)
+  just to drop it again. Only a miss clones the key, to store it.
+
+The range reads share `ActiveEntry` with the three-callback methods, so a
+range read can wait for a flight that a callback-based caller started and the
+other way round. They are a second driver over the same engine
+(`run_range_sync` and `run_range_async`) rather than a helper over
+`get_or_try_insert_with_buf`, whose `alloc_buf(len)` contract cannot express
+a partial copy.
 
 ## `DashMap` integration and lock ordering
 

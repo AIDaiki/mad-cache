@@ -18,6 +18,11 @@
   (`get_or_try_insert`, `get_or_insert`, `get_or_try_fetch_with_buf`,
   `get_or_try_fetch`, and `get_or_fetch`) plus direct non-producing reads and
   writes.
+* Added single-flight range reads (`get_range_into_or_try_insert` and
+  `get_range_into_or_insert`, with `RangeError`) that copy part of an entry
+  into a caller's slice. A hit copies and verifies only the pages of that
+  range and a miss produces the whole entry once, so a small file can be taken
+  out of a large cached archive without copying the rest.
 * Added mirror sibling traits `concurrent::SyncCache` (`blocking::Cache`) and
   `concurrent::AsyncCache` (`asynchronous::Cache`) with `.blocking()` and
   `.asynchronous()` zero-cost views, along with runnable examples for mixed

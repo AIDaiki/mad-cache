@@ -26,7 +26,7 @@ use std::io;
 use std::ops::RangeBounds;
 use std::sync::Arc;
 
-use super::flight::{AccessError, Allocator, CachedSlice, PinnedBuf};
+use super::flight::{AccessError, Allocator, CachedSlice, PinnedBuf, RangeError};
 use crate::{Backend, OutOfBounds, Policy};
 
 /// Common non-waiting metadata and management operations shared by both
@@ -202,6 +202,81 @@ pub trait SyncCache<K>: ConcurrentCache<K> {
         self.get_or_try_fetch(key, produce)
     }
 
+    /// Copies `slice[offset..offset + dst.len()]` for `key` into `dst`,
+    /// producing the whole slice with `produce` if it is not cached.
+    ///
+    /// This is the single-flight counterpart of [`Self::get_range_into`] for
+    /// callers that need a small part of a large entry, such as one file of
+    /// an unpacked solid archive:
+    ///
+    /// * If `key` is in OS-discardable memory, only the pages covering the
+    ///   range are copied and verified, and `produce` is not called. Unlike
+    ///   [`Self::get_or_try_insert_with_buf`], this needs no buffer for the
+    ///   whole entry.
+    /// * If `key` is missing, or a page of the range was reclaimed by the OS,
+    ///   one caller runs `produce` for the whole slice while concurrent
+    ///   callers wait. Each of them then copies its range straight from the
+    ///   temporarily non-discardable mapping, which is sealed into
+    ///   OS-discardable memory once the last of them is done.
+    ///
+    /// The key is borrowed, as in [`Self::get_range_into`]: a hit needs no
+    /// owned key, and a miss clones it.
+    ///
+    /// Returns [`RangeError::OutOfBounds`] if the range exceeds the slice. A
+    /// slice produced by this call stays cached even so. Returns
+    /// [`RangeError::Callback`] if `produce` fails, and then caches nothing.
+    ///
+    /// `produce` runs without any cache lock held, and the rules about
+    /// [dependencies between keys](crate::concurrent#deadlocks) apply to it.
+    fn get_range_into_or_try_insert<P, E>(
+        &self,
+        key: &K,
+        offset: usize,
+        dst: &mut [u8],
+        produce: P,
+    ) -> Result<(), RangeError<E>>
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> Result<PinnedBuf<Self::Backend>, E>;
+
+    /// [`Self::get_range_into_or_try_insert`] for an `io::Result` producer.
+    ///
+    /// A range that exceeds the slice is reported as
+    /// [`io::ErrorKind::UnexpectedEof`], with the [`OutOfBounds`] details as
+    /// the inner error.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use mad_cache::Policy;
+    /// use mad_cache::concurrent::{HashCache, SyncCache};
+    ///
+    /// let cache = HashCache::<&str>::new(Policy::NoEviction);
+    /// let (key, offset) = ("setup.rar", 1_000_000);
+    /// let mut file = [0u8; 4];
+    /// cache
+    ///     .get_range_into_or_insert(&key, offset, &mut file, |alloc| {
+    ///         // Runs only if the archive is not cached: unpack all of it.
+    ///         let mut unpacked = alloc.alloc(4 << 20)?;
+    ///         unpacked[offset..offset + 4].copy_from_slice(b"MZ\x90\0");
+    ///         Ok(unpacked)
+    ///     })
+    ///     .unwrap();
+    /// assert_eq!(&file, b"MZ\x90\0");
+    /// ```
+    fn get_range_into_or_insert<P>(
+        &self,
+        key: &K,
+        offset: usize,
+        dst: &mut [u8],
+        produce: P,
+    ) -> io::Result<()>
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> io::Result<PinnedBuf<Self::Backend>>,
+    {
+        self.get_range_into_or_try_insert(key, offset, dst, produce)
+            .map_err(io::Error::from)
+    }
+
     /// Copies the entire cached slice for `key` into a newly allocated
     /// `Vec<u8>`.
     fn get(&self, key: &K) -> Option<Vec<u8>>;
@@ -373,6 +448,41 @@ pub trait AsyncCache<K>: ConcurrentCache<K> {
         self.get_or_try_fetch(key, produce)
     }
 
+    /// Asynchronous sibling of [`SyncCache::get_range_into_or_try_insert`].
+    ///
+    /// Waits for an in-flight producer without blocking the executor thread.
+    /// Dropping the future while it waits or produces is safe: a cancelled
+    /// production leaves nothing cached and wakes the other waiters.
+    fn get_range_into_or_try_insert<P, PFut, E>(
+        &self,
+        key: &K,
+        offset: usize,
+        dst: &mut [u8],
+        produce: P,
+    ) -> impl Future<Output = Result<(), RangeError<E>>> + Send
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+        PFut: Future<Output = Result<PinnedBuf<Self::Backend>, E>> + Send,
+        E: Send;
+
+    /// Asynchronous sibling of [`SyncCache::get_range_into_or_insert`].
+    fn get_range_into_or_insert<P, PFut>(
+        &self,
+        key: &K,
+        offset: usize,
+        dst: &mut [u8],
+        produce: P,
+    ) -> impl Future<Output = io::Result<()>> + Send
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+        PFut: Future<Output = io::Result<PinnedBuf<Self::Backend>>> + Send,
+    {
+        // The inner future is `Send` for every `K`. Wrapping it, instead of
+        // capturing `key`, keeps this method free of a `K: Sync` bound.
+        let read = self.get_range_into_or_try_insert(key, offset, dst, produce);
+        async move { read.await.map_err(io::Error::from) }
+    }
+
     /// Asynchronous sibling of [`SyncCache::get`].
     fn get(&self, key: &K) -> impl Future<Output = Option<Vec<u8>>> + Send;
 
@@ -405,7 +515,7 @@ pub mod blocking {
 
     use super::ConcurrentCache;
     pub use super::SyncCache as Cache;
-    use crate::concurrent::flight::{AccessError, Allocator, CachedSlice, PinnedBuf};
+    use crate::concurrent::flight::{AccessError, Allocator, CachedSlice, PinnedBuf, RangeError};
     use crate::{OutOfBounds, Policy};
 
     /// Zero-cost synchronous view over a concurrent cache.
@@ -486,6 +596,20 @@ pub mod blocking {
                 .get_or_try_insert_with_buf(key, produce, use_data, alloc_buf)
         }
 
+        fn get_range_into_or_try_insert<P, E>(
+            &self,
+            key: &K,
+            offset: usize,
+            dst: &mut [u8],
+            produce: P,
+        ) -> Result<(), RangeError<E>>
+        where
+            P: FnOnce(Allocator<Self::Backend>) -> Result<PinnedBuf<Self::Backend>, E>,
+        {
+            self.0
+                .get_range_into_or_try_insert(key, offset, dst, produce)
+        }
+
         fn get(&self, key: &K) -> Option<Vec<u8>> {
             self.0.get(key)
         }
@@ -521,7 +645,7 @@ pub mod asynchronous {
 
     pub use super::AsyncCache as Cache;
     use super::ConcurrentCache;
-    use crate::concurrent::flight::{AccessError, Allocator, CachedSlice, PinnedBuf};
+    use crate::concurrent::flight::{AccessError, Allocator, CachedSlice, PinnedBuf, RangeError};
     use crate::{OutOfBounds, Policy};
 
     /// Zero-cost asynchronous view over a concurrent cache.
@@ -605,6 +729,22 @@ pub mod asynchronous {
         {
             self.0
                 .get_or_try_insert_with_buf(key, produce, use_data, alloc_buf)
+        }
+
+        fn get_range_into_or_try_insert<P, PFut, E>(
+            &self,
+            key: &K,
+            offset: usize,
+            dst: &mut [u8],
+            produce: P,
+        ) -> impl Future<Output = Result<(), RangeError<E>>> + Send
+        where
+            P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+            PFut: Future<Output = Result<PinnedBuf<Self::Backend>, E>> + Send,
+            E: Send,
+        {
+            self.0
+                .get_range_into_or_try_insert(key, offset, dst, produce)
         }
 
         fn get(&self, key: &K) -> impl Future<Output = Option<Vec<u8>>> + Send {
@@ -704,6 +844,19 @@ macro_rules! delegate_sync_cache {
                 (**self).get_or_try_insert_with_buf(key, produce, use_data, alloc_buf)
             }
 
+            fn get_range_into_or_try_insert<P, E>(
+                &self,
+                key: &K,
+                offset: usize,
+                dst: &mut [u8],
+                produce: P,
+            ) -> Result<(), RangeError<E>>
+            where
+                P: FnOnce(Allocator<Self::Backend>) -> Result<PinnedBuf<Self::Backend>, E>,
+            {
+                (**self).get_range_into_or_try_insert(key, offset, dst, produce)
+            }
+
             fn get(&self, key: &K) -> Option<Vec<u8>> {
                 (**self).get(key)
             }
@@ -753,6 +906,21 @@ macro_rules! delegate_async_cache {
                 E: Send,
             {
                 (**self).get_or_try_insert_with_buf(key, produce, use_data, alloc_buf)
+            }
+
+            fn get_range_into_or_try_insert<P, PFut, E>(
+                &self,
+                key: &K,
+                offset: usize,
+                dst: &mut [u8],
+                produce: P,
+            ) -> impl Future<Output = Result<(), RangeError<E>>> + Send
+            where
+                P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+                PFut: Future<Output = Result<PinnedBuf<Self::Backend>, E>> + Send,
+                E: Send,
+            {
+                (**self).get_range_into_or_try_insert(key, offset, dst, produce)
             }
 
             fn get(&self, key: &K) -> impl Future<Output = Option<Vec<u8>>> + Send {
