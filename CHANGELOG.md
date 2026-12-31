@@ -9,9 +9,11 @@
 * Added a three-callback single-flight protocol
   (`get_or_try_insert_with_buf`) with `PinnedBuf` / `Allocator`, `CachedSlice`,
   and `AccessError`: metadata locks are never held across callbacks, copies,
-  OS mapping calls, or waits, allowing recursive cache lookups without
-  deadlocking while waiters share temporarily non-discardable OS mappings
-  until the last consumer seals them into discardable memory.
+  OS mapping calls, or waits, so callbacks can look up other keys in the same
+  cache, and waiters share temporarily non-discardable OS mappings until the
+  last consumer seals them into discardable memory. Dependencies between keys
+  must not form a cycle: a `produce` callback that waits, directly or through
+  other keys, for its own key deadlocks.
 * Added simpler convenience helpers layered over the three-callback core
   (`get_or_try_insert`, `get_or_insert`, `get_or_try_fetch_with_buf`,
   `get_or_try_fetch`, and `get_or_fetch`) plus direct non-producing reads and

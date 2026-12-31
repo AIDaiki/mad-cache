@@ -19,7 +19,8 @@
 //! and eviction updates. Data production, copying out of discardable memory,
 //! sentinel scanning, OS advising/unmapping, waiting, and user callbacks all
 //! run **outside** cache locks, so unrelated keys never block one another and
-//! callbacks may recursively query the same cache without deadlocking.
+//! callbacks may use the same cache, as long as the dependencies between keys
+//! [form no cycle](#deadlocks).
 //!
 //! Each cache type supports both synchronous threads and asynchronous tasks on
 //! the same instance using only `std::sync::{Mutex, Condvar}` and
@@ -51,6 +52,47 @@
 //!     .unwrap();
 //! assert_eq!(sum, 48);
 //! ```
+//!
+//! # Deadlocks
+//!
+//! No cache lock is held while `produce`, `use_data`, or `alloc_buf` run, so
+//! these callbacks may use the same cache: `produce` for a file can request
+//! the archive that contains it, whose `produce` requests a disk image, and
+//! so on.
+//!
+//! Waiting for another caller's result is still a dependency between keys.
+//! The `get_or_*` methods of [`SyncCache`] and [`AsyncCache`] wait while
+//! another caller's `produce` for the same key is running, so that all
+//! callers share one result. Such waits must not form a cycle:
+//!
+//! * `produce` for key `A` that requests `A` again waits for itself.
+//! * If `produce` for `X` requests `Y` while another thread's `produce` for
+//!   `Y` requests `X`, each waits for the other.
+//!
+//! The cache does not detect cycles. The threads involved stay blocked and
+//! the futures involved stay pending, along with every other caller waiting
+//! for one of those keys. Dropping one of the futures breaks the cycle; a
+//! cycle of blocked threads never ends. Make sure that `produce` never
+//! waits, directly or through other keys, for its own key.
+//!
+//! Only a running `produce` makes other callers wait:
+//!
+//! * Once `produce` returns, the data is available to everyone, and
+//!   `use_data` may even request its own key again.
+//! * `get`, `get_into`, `get_range`, and `get_range_into` never wait for a
+//!   producer. They report a miss for a key that is still being produced, as
+//!   do `contains_key` and `slice_len`.
+//! * A `produce` that fails, panics, or is cancelled wakes its waiters, and
+//!   one of them takes over with its own `produce`.
+//!
+//! In async code, a producing future keeps its key in production until it
+//! completes or is dropped, so its waiters make no progress while nobody
+//! polls it. A blocking [`SyncCache`] call inside an async task blocks the
+//! executor thread while it waits, which deadlocks if the producer needs
+//! that thread; use [`AsyncCache`] there.
+//!
+//! The key's `Hash`, `Eq`, `Ord`, `Clone`, and `Drop` implementations and the
+//! hasher may run under internal locks and must not use the cache.
 
 #![forbid(unsafe_code)]
 
@@ -452,6 +494,119 @@ mod tests {
 
         assert_eq!(result, b"FILE");
         assert_eq!(cache.len(), 3);
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn reads_of_a_key_in_production_miss_instead_of_waiting() {
+        let cache = HashCache::<&str>::new(Policy::NoEviction);
+        let sync = cache.blocking();
+
+        let len = sync
+            .get_or_try_insert(
+                "a",
+                |alloc| {
+                    // `produce` must not wait for its own key, but it may
+                    // look at it: non-producing reads report a miss.
+                    assert_eq!(sync.get(&"a"), None);
+                    let mut dst = vec![1u8];
+                    assert!(!sync.get_into(&"a", &mut dst));
+                    assert!(dst.is_empty());
+                    assert_eq!(sync.get_range(&"a", ..), Ok(None));
+                    assert_eq!(sync.get_range_into(&"a", 0, &mut [0u8; 1]), Ok(false));
+                    assert_eq!(block_on(cache.asynchronous().get(&"a")), None);
+                    assert!(!cache.contains_key(&"a"));
+                    assert_eq!(cache.slice_len(&"a"), None);
+                    alloc.from_slice(b"abc")
+                },
+                |data| Ok::<_, io::Error>(data.len()),
+            )
+            .unwrap();
+        assert_eq!(len, 3);
+        assert_eq!(sync.get(&"a").as_deref(), Some(b"abc".as_slice()));
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn dependency_cycles_stay_pending_until_a_future_is_dropped() {
+        let cache = HashCache::<&str>::new(Policy::NoEviction);
+        let ac = cache.asynchronous();
+        let flag = || Arc::new(FlagWaker(AtomicBool::new(false)));
+
+        // 1. `produce` for "a" requests "a": it waits for itself. Nothing
+        //    wakes the future, and polling it again changes nothing.
+        let w = flag();
+        let waker = Waker::from(Arc::clone(&w));
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = Box::pin(ac.get_or_fetch("a", |alloc| async move {
+            let again = ac
+                .get_or_fetch("a", |_| async move { unreachable!("a is in production") })
+                .await?;
+            alloc.from_slice(&again)
+        }));
+        for _ in 0..3 {
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(!w.0.load(Ordering::SeqCst));
+        // The producer and its own nested waiter.
+        assert_eq!(cache.active_holders("a"), 2);
+
+        // Dropping the future releases the key for other callers.
+        drop(fut);
+        let a = block_on(ac.get_or_fetch("a", |alloc| async move { alloc.from_slice(b"a") }));
+        assert_eq!(&*a.unwrap(), b"a");
+
+        // 2. `produce` for "x" requests "y" while `produce` for "y" requests
+        //    "x": each waits for the other.
+        let gate = Gate::new();
+        let (wx, wy) = (flag(), flag());
+        let waker_x = Waker::from(Arc::clone(&wx));
+        let waker_y = Waker::from(Arc::clone(&wy));
+        let mut cx_x = Context::from_waker(&waker_x);
+        let mut cx_y = Context::from_waker(&waker_y);
+        let mut fut_x = Box::pin(ac.get_or_fetch("x", {
+            let opened = gate.wait();
+            move |alloc| async move {
+                opened.await;
+                let y = ac
+                    .get_or_fetch("y", |_| async move { unreachable!("y is in production") })
+                    .await?;
+                alloc.from_slice(&y)
+            }
+        }));
+        let mut fut_y = std::pin::pin!(ac.get_or_fetch("y", |alloc| async move {
+            // Produces "x" itself once `fut_x` is dropped.
+            let x = ac
+                .get_or_fetch("x", |alloc| async move { alloc.from_slice(b"x") })
+                .await?;
+            alloc.from_slice(&x)
+        }));
+        // "x" is in production, paused at the gate.
+        assert!(fut_x.as_mut().poll(&mut cx_x).is_pending());
+        // "y" is in production and waits for "x".
+        assert!(fut_y.as_mut().poll(&mut cx_y).is_pending());
+        // "x" now waits for "y", which closes the cycle.
+        gate.open();
+        assert!(fut_x.as_mut().poll(&mut cx_x).is_pending());
+        wx.0.store(false, Ordering::SeqCst);
+        for _ in 0..3 {
+            assert!(fut_x.as_mut().poll(&mut cx_x).is_pending());
+            assert!(fut_y.as_mut().poll(&mut cx_y).is_pending());
+        }
+        assert!(!wx.0.load(Ordering::SeqCst));
+        assert!(!wy.0.load(Ordering::SeqCst));
+
+        // Dropping one future fails its flight, which wakes the other one.
+        drop(fut_x);
+        assert!(wy.0.load(Ordering::SeqCst));
+        let y = match fut_y.as_mut().poll(&mut cx_y) {
+            Poll::Ready(res) => res.unwrap(),
+            Poll::Pending => panic!("the cycle is broken"),
+        };
+        assert_eq!(&*y, b"x");
+        drop(y);
+        assert_eq!(cache.blocking().get(&"x").as_deref(), Some(b"x".as_slice()));
+        assert_eq!(cache.blocking().get(&"y").as_deref(), Some(b"x".as_slice()));
         cache.check_invariants();
     }
 

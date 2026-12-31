@@ -19,8 +19,10 @@
 //!   using [`mad_cache::concurrent::AsyncCache`].
 //! * CPU-bound extraction runs synchronously on worker threads using
 //!   [`mad_cache::concurrent::SyncCache`], resolving nested keys recursively
-//!   inside the **same** cache without deadlocking:
+//!   inside the **same** cache:
 //!   `target file` -> `CAB archive` -> `unpacked floppy image` -> `7z download`.
+//!   These dependencies only go one way, so no `produce` callback ever waits
+//!   for its own key, which would deadlock.
 //! * Single-flight coalescing ensures each floppy `.7z`, floppy image, and
 //!   `.CAB` is produced once while concurrent waiters share the temporarily
 //!   non-discardable OS mapping with zero extra buffer allocation; the last

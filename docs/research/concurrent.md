@@ -1,8 +1,9 @@
 # Concurrent Cache Design Research
 
-Research behind decisions D17–D20 in [../ideas.md](../ideas.md), conducted on
+Research behind decisions D17–D21 in [../ideas.md](../ideas.md), conducted on
 2026-12-29 to design a multithreading- and async-aware interface for
-`mad-cache`.
+`mad-cache`. The analysis of dependency cycles between keys (D21) was added on
+2026-12-31.
 
 ## Problem constraints
 
@@ -36,6 +37,9 @@ All concurrent caches enforce one invariant:
 Evicted or replaced storage handles are collected under the metadata lock and
 dropped only after releasing all locks so kernel `munmap` / TLB shootdowns
 never extend critical sections.
+
+Key and hasher code (`Hash`, `Eq`, `Ord`, `Clone`, `Drop`, and `BuildHasher`)
+does run under these locks, as in any map, and must not use the cache.
 
 ## Two-phase storage and three-callback protocol
 
@@ -99,6 +103,57 @@ Every `+1` to the `holders` count is paired with an RAII guard
 async waiter future is cancelled even after being woken into `Consuming`, its
 `Drop` releases its holder count and triggers sealing if it was the last
 holder, preventing leaked pins or hung entries.
+
+### Dependency cycles between keys
+
+The lock discipline removes the deadlocks that cache locks would cause: a
+callback can use the same cache because no lock is held around it. It does
+not make every use of the cache deadlock-free, because single-flight
+coalescing is itself a wait.
+
+Only two of the states above make a caller wait:
+
+* `Producing`: `get_or_*` callers wait until the producer's `produce` returns
+  or fails. `produce` is user code and can take arbitrarily long.
+* `Sealing`: callers wait for the sentinel scan, the OS advisory call, and a
+  metadata update. No callback runs, so this wait is short and bounded.
+
+`Consuming`, `Sealed`, and discardable entries are served at once. The
+non-producing reads (`get`, `get_into`, `get_range`, and `get_range_into`)
+treat `Producing` as a miss instead of waiting.
+
+A caller that waits in `Producing` while it is itself inside `produce` for
+another key adds an edge to a wait-for graph between keys. A cycle in that
+graph never resolves:
+
+* `produce` for `A` requests `A`. The nested call finds `A` in `Producing`
+  and waits for the very `produce` it runs in.
+* `produce` for `X` requests `Y` while another thread's `produce` for `Y`
+  requests `X`. Each nested call waits for the other thread's `produce`.
+
+Sync callers block on the `Condvar` forever and async callers are never
+woken. Mixed cycles behave the same way, since both kinds of callers share
+`ActiveEntry`. Every other caller waiting for one of those keys is stuck
+with them. Dropping a future that takes part in the cycle marks its flight
+`Failed`, which wakes the waiters and lets one of them produce the key
+itself. A cycle of blocked threads has no such way out.
+
+Once `produce` returns, the entry is `Consuming` and nobody waits for it any
+more. `use_data` can therefore request its own key again.
+
+The same wait explains two hazards in async code. A producing future keeps
+its key in `Producing` until it completes or is dropped, so waiters make no
+progress while nobody polls it. A blocking `SyncCache` call inside an async
+task blocks the executor thread while it waits, which deadlocks if the
+producer needs that thread. `asynchronous::View` exposes only `AsyncCache` so
+that async code cannot block by accident.
+
+**Decision (D21):** Document dependency cycles instead of detecting them.
+Detection would need a wait-for graph spanning threads and async tasks,
+maintained on every wait. The workloads this cache targets have naturally
+acyclic dependencies (file -> archive -> disk image -> download), and callers
+that only want to look at a key without depending on it have the
+non-producing reads.
 
 ## Unified sync+async vs. three separate implementations
 

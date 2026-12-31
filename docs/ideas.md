@@ -195,7 +195,8 @@ planned in [plan.md](plan.md).
   direct read/write methods) layered on top
   ([research/concurrent.md](research/concurrent.md)). No cache, eviction, or
   shard lock is ever held across user callbacks, data copies, OS mapping
-  calls, or waits, making recursive callbacks deadlock-free. Producer and
+  calls, or waits, so callbacks can use the same cache without deadlocking on
+  a cache lock (D21 covers the waits that can still deadlock). Producer and
   waiters share the pinned `mmap` directly via `CachedSlice` without calling
   `alloc_buf`, and the last consumer seals it into discardable memory.
 * **D20.** Provide two sibling traits with identical method names and mirror
@@ -208,6 +209,17 @@ planned in [plan.md](plan.md).
   `DashCache` uses zero global locks under `Policy::NoEviction` and a strict
   `evictor_mutex -> DashMap shard` lock hierarchy with generation IDs under
   bounded policies.
+* **D21.** Document dependency cycles between keys instead of detecting them
+  ([research/concurrent.md](research/concurrent.md)). Single-flight makes a
+  `get_or_*` caller wait while another caller's `produce` for the same key
+  runs, so a `produce` that waits, directly or through other keys, for its
+  own key never returns: on one thread (`A` requests `A`) or across threads
+  (`X` requests `Y` while `Y` requests `X`). Detection would need a wait-for
+  graph spanning threads and async tasks, maintained on every wait, so
+  keeping key dependencies acyclic is left to the caller. Only a running
+  `produce` makes other callers wait: non-producing reads report a miss
+  instead, `use_data` and `alloc_buf` run once the data is available, and a
+  failed, panicking, or cancelled `produce` wakes its waiters.
 
 ## Open questions
 

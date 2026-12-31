@@ -25,12 +25,14 @@ automatically under memory pressure.
   `concurrent::BTreeCache`, and optional `concurrent::DashCache` (behind
   `--features dashmap`) keep only brief metadata operations under locks while
   all data production, copying, sentinel scanning, OS advising/unmapping,
-  waiting, and user callbacks run outside locks — preventing deadlocks on
-  recursive callbacks. Each cache supports both synchronous threads and
-  asynchronous tasks on the same instance (zero extra runtime dependencies)
-  and exposes mirror sibling traits (`SyncCache` / `blocking::Cache` and
-  `AsyncCache` / `asynchronous::Cache`) compatible with `bisync2`,
-  `async-generic`, `maybe-async`, and `maybe-async-cfg2`.
+  waiting, and user callbacks run outside locks. A callback can therefore look
+  up other keys in the same cache, as long as
+  [key dependencies form no cycle](#key-dependencies-must-not-form-a-cycle).
+  Each cache supports both synchronous threads and asynchronous tasks on the
+  same instance (zero extra runtime dependencies) and exposes mirror sibling
+  traits (`SyncCache` / `blocking::Cache` and `AsyncCache` /
+  `asynchronous::Cache`) compatible with `bisync2`, `async-generic`,
+  `maybe-async`, and `maybe-async-cfg2`.
 * **Subslice reads.** `get_range_into` and `get_range` copy any subslice into a
   caller buffer or `Vec<u8>`, touching and verifying only the backing pages
   covered by that range. Full-slice `get` and reusable-buffer `get_into` are
@@ -178,8 +180,8 @@ Starting with 0.1.2, for multithreaded or mixed sync+async workloads, use
 `mad_cache::concurrent` instead of wrapping `HashCache` in a `Mutex`. All heavy
 work — producing multi-megabyte objects, copying and verifying discardable
 bytes, scanning sentinels, unmapping evicted entries, and running user
-callbacks — executes outside cache locks, so recursive cache lookups cannot
-deadlock:
+callbacks — executes outside cache locks, so a callback can look up other
+keys in the same cache:
 
 ```toml
 [dependencies]
@@ -243,6 +245,31 @@ mixed async-download + sync-unpack nested archive example, and
 [examples/async_generic.rs](examples/async_generic.rs) for writing shared
 sync/async code with `bisync2`, `maybe-async`, `maybe-async-cfg2`, and
 `async-generic`.
+
+#### Key dependencies must not form a cycle
+
+The cache holds no lock of its own while your callbacks run, but waiting for
+another caller's result is still a dependency between keys.
+`get_or_try_insert_with_buf` and the helpers built on it wait while another
+caller's `produce` for the same key is running, so that all callers share one
+result. Such waits can deadlock:
+
+* `produce` for key `A` that requests `A` again waits for itself.
+* If `produce` for `X` requests `Y` while another thread's `produce` for `Y`
+  requests `X`, each waits for the other.
+
+The cache does not detect such cycles: blocked threads stay blocked, and
+futures stay pending until one of them is dropped. Make sure that `produce`
+never waits, directly or through other keys, for its own key. Dependencies
+that only go one way are safe at any depth, as in
+[examples/recursive_archive.rs](examples/recursive_archive.rs), where a file
+needs its CAB, the CAB needs a floppy image, and the image needs a download.
+
+Only a running `produce` makes other callers wait, and only the `get_or_*`
+methods wait for it. `get`, `get_into`, `get_range`, and `get_range_into`
+report a miss for a key that is still being produced. The module
+documentation in [src/concurrent.rs](src/concurrent.rs) covers the details,
+including what to watch for in async code.
 
 ## Oversubscribing RAM (256 GiB stress test)
 

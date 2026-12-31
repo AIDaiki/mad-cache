@@ -116,8 +116,11 @@ pub trait SyncCache<K>: ConcurrentCache<K> {
     ///    dead entry is lazily removed and the lookup retries.
     ///
     /// No cache, eviction, or shard lock is held during `produce`, `use_data`,
-    /// `alloc_buf`, or waiting, so callbacks may recursively access the same
-    /// cache on distinct keys without deadlocking.
+    /// `alloc_buf`, or waiting, so callbacks may use the same cache. Waiting
+    /// for another caller's `produce` is still a dependency between keys: a
+    /// `produce` that waits, directly or through other keys, for its own key
+    /// never returns, and neither do the callers waiting for it. See
+    /// [Deadlocks](crate::concurrent#deadlocks).
     fn get_or_try_insert_with_buf<P, U, A, Buf, R, E>(
         &self,
         key: K,
@@ -247,6 +250,9 @@ pub trait AsyncCache<K>: ConcurrentCache<K> {
     /// Waits on in-flight producers (whether sync or async) without blocking
     /// the executor thread. Dropping a waiting or producing future cleans up
     /// its registration or detaches the flight so remaining waiters can retry.
+    /// A producing future that is neither polled nor dropped keeps its waiters
+    /// pending, as does a `produce` that waits for its own key. See
+    /// [Deadlocks](crate::concurrent#deadlocks).
     fn get_or_try_insert_with_buf<P, PFut, U, UFut, A, AFut, Buf, R, E>(
         &self,
         key: K,
