@@ -158,8 +158,10 @@ documented in [ideas.md](ideas.md).
   supertrait of the sibling traits (D24). Done: "Split the keyed methods of
   ConcurrentCache into KeyedCache"
   (Ibf1612d5bfd262f62cdfdfb495425782a7afe1c98ec6522edbbcb67bbff12aaf).
-- [ ] **4.10.** Implement `KeyedCache<Q>`, `SyncCache<Q>`, and
+- [x] **4.10.** Implement `KeyedCache<Q>`, `SyncCache<Q>`, and
   `AsyncCache<Q>` for every borrowed form `Q` of a cache's key (D24, API-2).
+  Done: "Accept borrowed key forms in the sibling cache traits"
+  (If0f4c5e8e78cc8a170af87fadd186f4b754bd1646cbf6f1de0880759eb4f5a1b).
 
 ## Revisions
 

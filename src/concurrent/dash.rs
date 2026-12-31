@@ -797,42 +797,44 @@ where
     }
 }
 
-impl<K, S, B> KeyedCache<K> for DashCache<K, S, B>
+impl<K, Q, S, B> KeyedCache<Q> for DashCache<K, S, B>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
+    K: Borrow<Q> + Eq + Hash + Clone + Send + Sync + 'static,
+    Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
     S: BuildHasher + Clone + Send + Sync + 'static,
     B: Backend + 'static,
 {
-    fn contains_key(&self, key: &K) -> bool {
+    fn contains_key(&self, key: &Q) -> bool {
         DashCache::contains_key(self, key)
     }
 
-    fn slice_len(&self, key: &K) -> Option<usize> {
+    fn slice_len(&self, key: &Q) -> Option<usize> {
         DashCache::slice_len(self, key)
     }
 
-    fn remove(&self, key: &K) -> bool {
+    fn remove(&self, key: &Q) -> bool {
         DashCache::remove(self, key)
     }
 
-    fn insert(&self, key: &K, data: &[u8]) -> io::Result<bool> {
+    fn insert(&self, key: &Q, data: &[u8]) -> io::Result<bool> {
         DashCache::insert(self, key, data)
     }
 
-    fn insert_pinned(&self, key: &K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
+    fn insert_pinned(&self, key: &Q, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
         DashCache::insert_pinned(self, key, buf)
     }
 }
 
-impl<K, S, B> SyncCache<K> for DashCache<K, S, B>
+impl<K, Q, S, B> SyncCache<Q> for DashCache<K, S, B>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
+    K: Borrow<Q> + Eq + Hash + Clone + Send + Sync + 'static,
+    Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
     S: BuildHasher + Clone + Send + Sync + 'static,
     B: Backend + 'static,
 {
     fn get_or_try_insert_with_buf<P, U, A, Buf, R, E>(
         &self,
-        key: &K,
+        key: &Q,
         produce: P,
         use_data: U,
         alloc_buf: A,
@@ -848,7 +850,7 @@ where
 
     fn get_range_into_or_try_insert<P, E>(
         &self,
-        key: &K,
+        key: &Q,
         offset: usize,
         dst: &mut [u8],
         produce: P,
@@ -859,35 +861,36 @@ where
         run_range_sync(&self.table, key, offset, dst, produce)
     }
 
-    fn get(&self, key: &K) -> Option<Vec<u8>> {
+    fn get(&self, key: &Q) -> Option<Vec<u8>> {
         get_sync(&self.table, key)
     }
 
-    fn get_into(&self, key: &K, dst: &mut Vec<u8>) -> bool {
+    fn get_into(&self, key: &Q, dst: &mut Vec<u8>) -> bool {
         get_into_sync(&self.table, key, dst)
     }
 
-    fn get_range<Rg>(&self, key: &K, range: Rg) -> Result<Option<Vec<u8>>, OutOfBounds>
+    fn get_range<Rg>(&self, key: &Q, range: Rg) -> Result<Option<Vec<u8>>, OutOfBounds>
     where
         Rg: RangeBounds<usize>,
     {
         get_range_sync(&self.table, key, range)
     }
 
-    fn get_range_into(&self, key: &K, offset: usize, dst: &mut [u8]) -> Result<bool, OutOfBounds> {
+    fn get_range_into(&self, key: &Q, offset: usize, dst: &mut [u8]) -> Result<bool, OutOfBounds> {
         get_range_into_sync(&self.table, key, offset, dst)
     }
 }
 
-impl<K, S, B> AsyncCache<K> for DashCache<K, S, B>
+impl<K, Q, S, B> AsyncCache<Q> for DashCache<K, S, B>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
+    K: Borrow<Q> + Eq + Hash + Clone + Send + Sync + 'static,
+    Q: Eq + Hash + ToOwned<Owned = K> + Sync + ?Sized,
     S: BuildHasher + Clone + Send + Sync + 'static,
     B: Backend + 'static,
 {
     fn get_or_try_insert_with_buf<P, PFut, U, UFut, A, AFut, Buf, R, E>(
         &self,
-        key: &K,
+        key: &Q,
         produce: P,
         use_data: U,
         alloc_buf: A,
@@ -908,7 +911,7 @@ where
 
     fn get_range_into_or_try_insert<P, PFut, E>(
         &self,
-        key: &K,
+        key: &Q,
         offset: usize,
         dst: &mut [u8],
         produce: P,
@@ -921,17 +924,17 @@ where
         run_range_async(&self.table, key, offset, dst, produce)
     }
 
-    fn get(&self, key: &K) -> impl Future<Output = Option<Vec<u8>>> + Send {
+    fn get(&self, key: &Q) -> impl Future<Output = Option<Vec<u8>>> + Send {
         get_async(&self.table, key)
     }
 
-    fn get_into(&self, key: &K, dst: &mut Vec<u8>) -> impl Future<Output = bool> + Send {
+    fn get_into(&self, key: &Q, dst: &mut Vec<u8>) -> impl Future<Output = bool> + Send {
         get_into_async(&self.table, key, dst)
     }
 
     fn get_range<Rg>(
         &self,
-        key: &K,
+        key: &Q,
         range: Rg,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, OutOfBounds>> + Send
     where
@@ -942,7 +945,7 @@ where
 
     fn get_range_into(
         &self,
-        key: &K,
+        key: &Q,
         offset: usize,
         dst: &mut [u8],
     ) -> impl Future<Output = Result<bool, OutOfBounds>> + Send {
@@ -1065,7 +1068,7 @@ mod tests {
         assert_eq!(cache.slice_len(&"k".to_string()), Some(10));
         assert!(cache.force_discard("k"));
         assert_eq!(
-            crate::concurrent::tests::block_on(cache.asynchronous().get(&"k".into())),
+            crate::concurrent::tests::block_on(cache.asynchronous().get("k")),
             None
         );
         assert!(cache.is_empty());
@@ -1100,28 +1103,65 @@ mod tests {
 
     #[test]
     fn dash_cache_inserts_borrow_the_key_in_any_borrowed_form() {
-        // The inherent methods take any borrowed form of the key, and the
-        // trait methods, which an `Arc` resolves to, take `&K`.
+        // The inherent methods take any borrowed form of the key, and so do
+        // the trait methods, which an `Arc` and the views resolve to.
         let cache = Arc::new(DashCache::<String>::new(Policy::Lru(Limits::entries(4))));
         let key = String::from("by-ref");
         assert!((*cache).insert("direct", b"dash-direct").unwrap());
         assert!(cache.insert(&key, b"dash-by-ref").unwrap());
         let pinned = PinnedBuf::from_slice(b"dash-pinned").unwrap();
-        assert!((*cache).insert_pinned("pinned", pinned).unwrap());
+        assert!(cache.insert_pinned("pinned", pinned).unwrap());
         assert!(
             cache
                 .blocking()
-                .try_insert_with(&key, |alloc| alloc.from_slice(b"dash-replaced"))
+                .try_insert_with("by-ref", |alloc| alloc.from_slice(b"dash-replaced"))
                 .unwrap()
         );
 
         assert_eq!((*cache).slice_len("direct"), Some(11));
-        assert_eq!((*cache).slice_len("pinned"), Some(11));
+        assert_eq!(cache.slice_len("pinned"), Some(11));
         assert_eq!(
             cache.blocking().get(&key).as_deref(),
             Some(b"dash-replaced".as_slice())
         );
         assert_eq!(cache.len(), 3);
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn dash_cache_implements_the_sibling_traits_for_borrowed_key_forms() {
+        fn load<C: blocking::Cache<str>>(cache: &C, name: &str) -> io::Result<Vec<u8>> {
+            let data = cache.get_or_fetch(name, |alloc| alloc.from_slice(name.as_bytes()))?;
+            Ok(data.to_vec())
+        }
+
+        async fn load_async<C: asynchronous::Cache<str>>(
+            cache: &C,
+            name: &str,
+        ) -> io::Result<Vec<u8>> {
+            let bytes = name.as_bytes().to_vec();
+            let data = cache
+                .get_or_fetch(name, |alloc| async move { alloc.from_slice(&bytes) })
+                .await?;
+            Ok(data.to_vec())
+        }
+
+        let cache = DashCache::<String>::new(Policy::Sieve(Limits::entries(4)));
+        assert_eq!(load(&cache, "sync").unwrap(), b"sync");
+        let loaded = crate::concurrent::tests::block_on(load_async(&cache, "async"));
+        assert_eq!(loaded.unwrap(), b"async");
+
+        // The views take a `&String` and a `&str` alike.
+        let owned = String::from("sync");
+        let (sync, asynchronous) = (cache.blocking(), cache.asynchronous());
+        assert_eq!(sync.get(&owned).as_deref(), Some(&b"sync"[..]));
+        assert_eq!(sync.get("async").as_deref(), Some(&b"async"[..]));
+        let mut part = [0u8; 2];
+        let read = asynchronous.get_range_into("async", 3, &mut part);
+        assert_eq!(crate::concurrent::tests::block_on(read), Ok(true));
+        assert_eq!(&part, b"nc");
+        assert!(sync.remove("sync") && sync.remove(&String::from("async")));
+        assert!(cache.is_empty());
         cache.check_invariants();
     }
 

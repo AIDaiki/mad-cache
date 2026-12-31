@@ -38,8 +38,9 @@ Evicted or replaced storage handles are collected under the metadata lock and
 dropped only after releasing all locks so kernel `munmap` / TLB shootdowns
 never extend critical sections.
 
-Key and hasher code (`Hash`, `Eq`, `Ord`, `Clone`, `Drop`, and `BuildHasher`)
-does run under these locks, as in any map, and must not use the cache.
+Key and hasher code (`Hash`, `Eq`, `Ord`, `Borrow`, `ToOwned`, `Clone`,
+`Drop`, and `BuildHasher`) does run under these locks, as in any map, and
+must not use the cache.
 
 ## Two-phase storage and three-callback protocol
 
@@ -185,9 +186,13 @@ Generic libraries using `bisync2`, `maybe-async`, `maybe-async-cfg2`, or
 
 * Expose two sibling traits with **identical method names and mirror
   signatures** (modulo `async`/`.await` and `+ Send` futures):
-  * `concurrent::SyncCache<K>` (also exported as `concurrent::blocking::Cache`)
-  * `concurrent::AsyncCache<K>` (also exported as
+  * `concurrent::SyncCache<Q>` (also exported as `concurrent::blocking::Cache`)
+  * `concurrent::AsyncCache<Q>` (also exported as
     `concurrent::asynchronous::Cache`)
+
+  `Q` is the type that the methods borrow the key as, and a cache implements
+  both traits for every borrowed form of its key
+  ([borrowed-keys.md](borrowed-keys.md)).
 * Concrete cache types do **not** define conflicting inherent methods of the
   same names (which in Rust would shadow the trait methods on concrete types).
   Instead, callers either import one sibling trait or call `.blocking()` /

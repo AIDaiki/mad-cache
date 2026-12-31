@@ -207,7 +207,6 @@ use mad_cache::Policy;
 use mad_cache::concurrent::{HashCache, SyncCache};
 
 let cache = Arc::new(HashCache::<String>::new(Policy::NoEviction));
-let key = "archive.cab".to_string();
 let mut scratch = Vec::new();
 
 // Full three-callback single-flight API:
@@ -217,7 +216,7 @@ let mut scratch = Vec::new();
 // 3) `alloc_buf` is called ONLY when the entry is already discardable, so
 //    callers can reuse buffers or avoid allocating on the produce/waiter path.
 let total = cache.get_or_try_insert_with_buf(
-    &key,
+    "archive.cab",
     |alloc| {
         let mut buf = alloc.alloc(4096)?;
         buf.fill(7);
@@ -244,10 +243,11 @@ sibling traits (`SyncCache` / `blocking::Cache` and `AsyncCache` /
 * Direct `get`, `get_into`, `get_range`, `get_range_into`, `insert`,
   `insert_pinned`, and `try_insert_with`.
 
-All these methods borrow the key. A `get_or_*` hit needs no owned key, and a
-miss or an insert clones the key to store it. The traits take `&K`. The
-inherent `insert` and `insert_pinned` of the concrete caches also accept other
-borrowed forms of the key, such as a `&str` for a `String` key.
+All these methods borrow the key, in any of its borrowed forms: a cache with
+`String` keys takes a `&str` as well as a `&String`. A `get_or_*` hit needs
+no owned key, and a miss or an insert makes one to store. Generic code names
+the form that it passes in its bound: `C: SyncCache<str>` takes `&str`, and
+`C: SyncCache<String>` takes `&String`.
 
 The callbacks above always work on a whole entry. To take a small part out of
 a large one, such as one file of an unpacked solid archive, use a range read
@@ -260,11 +260,11 @@ all copy their parts before it becomes discardable:
 use mad_cache::Policy;
 use mad_cache::concurrent::{HashCache, SyncCache};
 
-let cache = HashCache::<&str>::new(Policy::NoEviction);
-let (key, offset) = ("setup.rar", 1_000_000);
+let cache = HashCache::<String>::new(Policy::NoEviction);
+let offset = 1_000_000;
 let mut file = [0u8; 4];
 cache
-    .get_range_into_or_insert(&key, offset, &mut file, |alloc| {
+    .get_range_into_or_insert("setup.rar", offset, &mut file, |alloc| {
         // Runs only if the archive is not cached: unpack all of it.
         let mut unpacked = alloc.alloc(4 << 20)?;
         unpacked[offset..offset + 4].copy_from_slice(b"MZ\x90\0");

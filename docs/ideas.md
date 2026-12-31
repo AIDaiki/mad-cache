@@ -200,8 +200,8 @@ planned in [plan.md](plan.md).
   waiters share the pinned `mmap` directly via `CachedSlice` without calling
   `alloc_buf`, and the last consumer seals it into discardable memory.
 * **D20.** Provide two sibling traits with identical method names and mirror
-  signatures — `concurrent::SyncCache<K>` (`blocking::Cache`) and
-  `concurrent::AsyncCache<K>` (`asynchronous::Cache`) — so callers can write
+  signatures — `concurrent::SyncCache` (`blocking::Cache`) and
+  `concurrent::AsyncCache` (`asynchronous::Cache`) — so callers can write
   sync/async-generic code with `bisync2`, `async-generic`, `maybe-async`, and
   `maybe-async-cfg2`, plus `.blocking()` and `.asynchronous()` zero-cost
   views on concrete caches to avoid inherent method shadowing and enforce
@@ -246,11 +246,11 @@ planned in [plan.md](plan.md).
   copy of the key when it stores an entry. Inherent methods take `&Q` with
   `K: Borrow<Q>`, plus `Q: ToOwned<Owned = K>` where the key may be stored,
   so that `cache.insert("name", data)` works for `String` keys. The byte
-  caches store the old key again when they replace an entry. The sibling
-  traits take `&K`, as their lookups do, because the bounds on `Q` differ
-  between hash and ordered maps (API-2). A caller that could have given its
-  key away pays for one key copy per stored entry, next to mapping and
-  filling that entry.
+  caches store the old key again when they replace an entry. A trait method
+  cannot take `&Q` in this way, because the bounds on `Q` differ between hash
+  and ordered maps, so the sibling traits name the borrowed form in their
+  type parameter (D24). A caller that could have given its key away pays for
+  one key copy per stored entry, next to mapping and filling that entry.
 * **D24.** The sibling traits accept the key in any borrowed form as well
   ([research/borrowed-keys.md](research/borrowed-keys.md), API-2). Their type
   parameter becomes the type that the methods borrow as the key, and it may
@@ -273,15 +273,20 @@ planned in [plan.md](plan.md).
 * **EVICT-1. Additional policies if needed (post-`0.1.0`).** Because `Policy`
   is `#[non_exhaustive]`, policies such as S3-FIFO or logical-byte accounting
   can be added without breaking callers.
-* **API-2. Borrowed forms of the key in the sibling traits.** `SyncCache<K>`
-  and `AsyncCache<K>` take `&K` (D23), so a cache keyed by `String` cannot be
-  queried through them with a `&str`. D24 decides how to accept `&Q`, and
-  plan steps 4.8 to 4.10 implement it.
 
 ## Implemented
 
 * **API-1. Optional typed-value wrappers (0.1.1).** `typed::HashCache` and
   `typed::BTreeCache` support sized values, slices, and slice DSTs (D16).
+* **API-2. Borrowed forms of the key in the sibling traits (0.2.0).**
+  `KeyedCache<Q>`, `SyncCache<Q>`, and `AsyncCache<Q>` take the key as `&Q`,
+  so a cache keyed by `String` is queried through them with a `&str` (D24).
+  Implemented in "Look up entries by borrowed key forms in the concurrent
+  engine" (If9653697e9e389d5c37bbba7c9005162408bbf464c5339768af580f7c856f71a),
+  "Split the keyed methods of ConcurrentCache into KeyedCache"
+  (Ibf1612d5bfd262f62cdfdfb495425782a7afe1c98ec6522edbbcb67bbff12aaf), and
+  "Accept borrowed key forms in the sibling cache traits"
+  (If0f4c5e8e78cc8a170af87fadd186f4b754bd1646cbf6f1de0880759eb4f5a1b).
 * **OS-1. macOS discardable-memory backends.** Implemented `macos::madvise`
   (`MADV_FREE_REUSABLE`) and `macos::mach` (`mach_vm_purgable_control`) in
   "Add macOS madvise and Mach purgeable backends"

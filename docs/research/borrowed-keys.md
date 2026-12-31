@@ -73,11 +73,11 @@ bound. A probe with this signature showed how it behaves at call sites:
   because `str::to_owned` returns a `String`. Its lookups keep accepting
   `"name"`.
 
-The sibling traits `SyncCache<K>` and `AsyncCache<K>` take `&K` instead, as
-their lookups do. `Q` needs `Hash + Eq` in the hash caches and `Ord` in the
-ordered one, and a trait method can state only one set of bounds.
+At this point the sibling traits `SyncCache<K>` and `AsyncCache<K>` took `&K`,
+as their lookups did. `Q` needs `Hash + Eq` in the hash caches and `Ord` in
+the ordered one, and a trait method can state only one set of bounds.
 [Borrowed forms in the sibling traits](#borrowed-forms-in-the-sibling-traits)
-returns to this.
+describes how they came to take other forms of the key as well.
 
 ## Costs
 
@@ -160,3 +160,10 @@ Costs:
 * **Less to infer from.** The key type no longer fixes the argument type, so
   `view.get(&"name".into())` needs a type, where `view.get("name")` now
   works.
+
+The implementation (plan steps 4.8 to 4.10) bore the probe out. The examples,
+which are written against `Cache<String>` and `Cache<ArchiveKey>`, compiled
+without a change, and so did the tests, except for calls of the
+`view.get(&"name".into())` kind. On a miss, `to_owned` of the borrowed form
+runs where `clone` of the key ran before, which is under the metadata lock in
+the mutex-based caches, so it must not use the cache either.

@@ -70,31 +70,40 @@ pub trait ConcurrentCache: Send + Sync {
 /// Operations on one key that never wait, shared by [`SyncCache`] and
 /// [`AsyncCache`].
 ///
+/// The methods borrow the key as `&Q`. A cache with keys of type `K`
+/// implements this trait for `K` itself and for every borrowed form `Q` of
+/// `K` that can make an owned key: `K: Borrow<Q>` and
+/// `Q: ToOwned<Owned = K>`, with the `Hash + Eq` or `Ord` that the cache
+/// asks of its keys. A cache with `String` keys is thus a
+/// `KeyedCache<String>` and a `KeyedCache<str>`, and the argument of a call
+/// tells which one is meant: `cache.remove(&name)` or
+/// `cache.remove("name")`.
+///
 /// Like [`ConcurrentCache`], this shared supertrait keeps calls such as
 /// `cache.remove(&k)` unambiguous even when both [`SyncCache`] and
 /// [`AsyncCache`] are in scope on an `Arc<C>`.
-pub trait KeyedCache<K>: ConcurrentCache {
+pub trait KeyedCache<Q: ?Sized>: ConcurrentCache {
     /// Returns `true` if `key` currently has a sealed entry in metadata.
-    fn contains_key(&self, key: &K) -> bool;
+    fn contains_key(&self, key: &Q) -> bool;
 
     /// Returns the logical byte length of the sealed entry for `key`, if any.
-    fn slice_len(&self, key: &K) -> Option<usize>;
+    fn slice_len(&self, key: &Q) -> Option<usize>;
 
     /// Removes `key` from the cache (and detaches any in-flight production),
     /// returning `true` if a sealed entry was removed.
-    fn remove(&self, key: &K) -> bool;
+    fn remove(&self, key: &Q) -> bool;
 
     /// Copies `data` into discardable memory under `key`, replacing any
     /// existing entry. All allocation and copying occur outside cache locks.
     ///
-    /// The key is borrowed, and the cache stores a clone of it.
-    fn insert(&self, key: &K, data: &[u8]) -> io::Result<bool>;
+    /// The key is borrowed, and the cache stores an owned copy of it.
+    fn insert(&self, key: &Q, data: &[u8]) -> io::Result<bool>;
 
     /// Seals `buf` into discardable memory and installs it under `key`,
     /// replacing any existing entry. Sealing occurs outside cache locks.
     ///
-    /// The key is borrowed, and the cache stores a clone of it.
-    fn insert_pinned(&self, key: &K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool>;
+    /// The key is borrowed, and the cache stores an owned copy of it.
+    fn insert_pinned(&self, key: &Q, buf: PinnedBuf<Self::Backend>) -> io::Result<bool>;
 }
 
 /// Synchronous (blocking) concurrent cache interface.
@@ -103,10 +112,39 @@ pub trait KeyedCache<K>: ConcurrentCache {
 /// orders, and return types modulo `async`/`.await`) so generic code can use
 /// `bisync2`, `async-generic`, `maybe-async`, or `maybe-async-cfg2` by
 /// swapping between [`blocking::Cache`] and [`asynchronous::Cache`].
-pub trait SyncCache<K>: KeyedCache<K> {
+///
+/// # Key forms
+///
+/// `Q` is the type that the methods borrow the key as, and a cache
+/// implements this trait for every borrowed form of its key (see
+/// [`KeyedCache`]). Generic code names the form that it passes:
+/// `C: SyncCache<String>` takes `&String`, and `C: SyncCache<str>` takes
+/// `&str`. A concrete cache, a view of it, or an `Arc` of it takes any form
+/// of its key, with nothing to name:
+///
+/// ```
+/// use std::io;
+/// use mad_cache::Policy;
+/// use mad_cache::concurrent::{HashCache, SyncCache};
+///
+/// fn greeting<C: SyncCache<str>>(cache: &C) -> io::Result<Vec<u8>> {
+///     cache.get_or_insert(
+///         "greeting",
+///         |alloc| alloc.from_slice(b"hello"),
+///         |data| data.to_vec(),
+///     )
+/// }
+///
+/// let cache = HashCache::<String>::new(Policy::NoEviction);
+/// assert_eq!(greeting(&cache).unwrap(), b"hello");
+/// let owned = String::from("greeting");
+/// assert_eq!(cache.blocking().get(&owned).unwrap(), b"hello");
+/// assert_eq!(cache.blocking().get("greeting").unwrap(), b"hello");
+/// ```
+pub trait SyncCache<Q: ?Sized>: KeyedCache<Q> {
     /// Builds a value directly into a [`PinnedBuf`] via `produce` and installs
     /// it under `key`, replacing any existing entry.
-    fn try_insert_with<P>(&self, key: &K, produce: P) -> io::Result<bool>
+    fn try_insert_with<P>(&self, key: &Q, produce: P) -> io::Result<bool>
     where
         P: FnOnce(Allocator<Self::Backend>) -> io::Result<PinnedBuf<Self::Backend>>,
     {
@@ -128,7 +166,7 @@ pub trait SyncCache<K>: KeyedCache<K> {
     ///    on the verified [`CachedSlice`]. If OS reclamation is detected, the
     ///    dead entry is lazily removed and the lookup retries.
     ///
-    /// The key is borrowed: a hit needs no owned key, and a miss clones it.
+    /// The key is borrowed: a hit needs no owned key, and a miss makes one.
     ///
     /// No cache, eviction, or shard lock is held during `produce`, `use_data`,
     /// `alloc_buf`, or waiting, so callbacks may use the same cache. Waiting
@@ -138,7 +176,7 @@ pub trait SyncCache<K>: KeyedCache<K> {
     /// [Deadlocks](crate::concurrent#deadlocks).
     fn get_or_try_insert_with_buf<P, U, A, Buf, R, E>(
         &self,
-        key: &K,
+        key: &Q,
         produce: P,
         use_data: U,
         alloc_buf: A,
@@ -152,7 +190,7 @@ pub trait SyncCache<K>: KeyedCache<K> {
     /// Two-callback fallible access built on [`Self::get_or_try_insert_with_buf`],
     /// using a newly allocated `Vec<u8>` only when reading from already-sealed
     /// OS-discardable memory.
-    fn get_or_try_insert<P, U, R, E>(&self, key: &K, produce: P, use_data: U) -> Result<R, E>
+    fn get_or_try_insert<P, U, R, E>(&self, key: &Q, produce: P, use_data: U) -> Result<R, E>
     where
         P: FnOnce(Allocator<Self::Backend>) -> Result<PinnedBuf<Self::Backend>, E>,
         U: FnOnce(CachedSlice<Vec<u8>, Self::Backend>) -> Result<R, E>,
@@ -168,7 +206,7 @@ pub trait SyncCache<K>: KeyedCache<K> {
 
     /// Two-callback access with an `io::Result` producer and an infallible
     /// consumer, using a default `Vec<u8>` copy buffer on discardable hits.
-    fn get_or_insert<P, U, R>(&self, key: &K, produce: P, use_data: U) -> io::Result<R>
+    fn get_or_insert<P, U, R>(&self, key: &Q, produce: P, use_data: U) -> io::Result<R>
     where
         P: FnOnce(Allocator<Self::Backend>) -> io::Result<PinnedBuf<Self::Backend>>,
         U: FnOnce(CachedSlice<Vec<u8>, Self::Backend>) -> R,
@@ -183,7 +221,7 @@ pub trait SyncCache<K>: KeyedCache<K> {
     /// non-discardable until the last pinned handle is dropped.
     fn get_or_try_fetch_with_buf<P, A, Buf, E>(
         &self,
-        key: &K,
+        key: &Q,
         produce: P,
         alloc_buf: A,
     ) -> Result<CachedSlice<Buf, Self::Backend>, AccessError<E>>
@@ -200,7 +238,7 @@ pub trait SyncCache<K>: KeyedCache<K> {
     /// already-discardable hits).
     fn get_or_try_fetch<P, E>(
         &self,
-        key: &K,
+        key: &Q,
         produce: P,
     ) -> Result<CachedSlice<Vec<u8>, Self::Backend>, E>
     where
@@ -212,7 +250,7 @@ pub trait SyncCache<K>: KeyedCache<K> {
     /// One-callback `io::Result` access returning a verified [`CachedSlice`].
     fn get_or_fetch<P>(
         &self,
-        key: &K,
+        key: &Q,
         produce: P,
     ) -> io::Result<CachedSlice<Vec<u8>, Self::Backend>>
     where
@@ -239,7 +277,7 @@ pub trait SyncCache<K>: KeyedCache<K> {
     ///   OS-discardable memory once the last of them is done.
     ///
     /// The key is borrowed, as in [`Self::get_range_into`]: a hit needs no
-    /// owned key, and a miss clones it.
+    /// owned key, and a miss makes one.
     ///
     /// Returns [`RangeError::OutOfBounds`] if the range exceeds the slice. A
     /// slice produced by this call stays cached even so. Returns
@@ -249,7 +287,7 @@ pub trait SyncCache<K>: KeyedCache<K> {
     /// [dependencies between keys](crate::concurrent#deadlocks) apply to it.
     fn get_range_into_or_try_insert<P, E>(
         &self,
-        key: &K,
+        key: &Q,
         offset: usize,
         dst: &mut [u8],
         produce: P,
@@ -269,11 +307,11 @@ pub trait SyncCache<K>: KeyedCache<K> {
     /// use mad_cache::Policy;
     /// use mad_cache::concurrent::{HashCache, SyncCache};
     ///
-    /// let cache = HashCache::<&str>::new(Policy::NoEviction);
-    /// let (key, offset) = ("setup.rar", 1_000_000);
+    /// let cache = HashCache::<String>::new(Policy::NoEviction);
+    /// let offset = 1_000_000;
     /// let mut file = [0u8; 4];
     /// cache
-    ///     .get_range_into_or_insert(&key, offset, &mut file, |alloc| {
+    ///     .get_range_into_or_insert("setup.rar", offset, &mut file, |alloc| {
     ///         // Runs only if the archive is not cached: unpack all of it.
     ///         let mut unpacked = alloc.alloc(4 << 20)?;
     ///         unpacked[offset..offset + 4].copy_from_slice(b"MZ\x90\0");
@@ -284,7 +322,7 @@ pub trait SyncCache<K>: KeyedCache<K> {
     /// ```
     fn get_range_into_or_insert<P>(
         &self,
-        key: &K,
+        key: &Q,
         offset: usize,
         dst: &mut [u8],
         produce: P,
@@ -298,20 +336,20 @@ pub trait SyncCache<K>: KeyedCache<K> {
 
     /// Copies the entire cached slice for `key` into a newly allocated
     /// `Vec<u8>`.
-    fn get(&self, key: &K) -> Option<Vec<u8>>;
+    fn get(&self, key: &Q) -> Option<Vec<u8>>;
 
     /// Copies the entire cached slice for `key` into `dst`, reusing capacity.
-    fn get_into(&self, key: &K, dst: &mut Vec<u8>) -> bool;
+    fn get_into(&self, key: &Q, dst: &mut Vec<u8>) -> bool;
 
     /// Copies `range` of the cached slice for `key` into a newly allocated
     /// `Vec<u8>`.
-    fn get_range<Rg>(&self, key: &K, range: Rg) -> Result<Option<Vec<u8>>, OutOfBounds>
+    fn get_range<Rg>(&self, key: &Q, range: Rg) -> Result<Option<Vec<u8>>, OutOfBounds>
     where
         Rg: RangeBounds<usize>;
 
     /// Copies `slice[offset..offset + dst.len()]` for `key` into `dst` and
     /// verifies that every touched page is still intact.
-    fn get_range_into(&self, key: &K, offset: usize, dst: &mut [u8]) -> Result<bool, OutOfBounds>;
+    fn get_range_into(&self, key: &Q, offset: usize, dst: &mut [u8]) -> Result<bool, OutOfBounds>;
 }
 
 /// Asynchronous concurrent cache interface.
@@ -320,16 +358,21 @@ pub trait SyncCache<K>: KeyedCache<K> {
 /// `async-generic`, `maybe-async`, or `maybe-async-cfg2` by swapping between
 /// [`asynchronous::Cache`] and [`blocking::Cache`]. Returned futures are
 /// `Send` for multithreaded executors such as Tokio.
-pub trait AsyncCache<K>: KeyedCache<K> {
+///
+/// `Q` is the type that the methods borrow the key as, with the same
+/// [key forms](SyncCache#key-forms) as in [`SyncCache`]. The futures hold
+/// the borrowed key, so the caches implement this trait for the forms that
+/// are [`Sync`].
+pub trait AsyncCache<Q: ?Sized>: KeyedCache<Q> {
     /// Builds a value asynchronously into a [`PinnedBuf`] via `produce` and
     /// installs it under `key`, replacing any existing entry.
     fn try_insert_with<P, PFut>(
         &self,
-        key: &K,
+        key: &Q,
         produce: P,
     ) -> impl Future<Output = io::Result<bool>> + Send
     where
-        K: Sync,
+        Q: Sync,
         P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
         PFut: Future<Output = io::Result<PinnedBuf<Self::Backend>>> + Send,
     {
@@ -349,7 +392,7 @@ pub trait AsyncCache<K>: KeyedCache<K> {
     /// [Deadlocks](crate::concurrent#deadlocks).
     fn get_or_try_insert_with_buf<P, PFut, U, UFut, A, AFut, Buf, R, E>(
         &self,
-        key: &K,
+        key: &Q,
         produce: P,
         use_data: U,
         alloc_buf: A,
@@ -368,7 +411,7 @@ pub trait AsyncCache<K>: KeyedCache<K> {
     /// Asynchronous sibling of [`SyncCache::get_or_try_insert`].
     fn get_or_try_insert<P, PFut, U, UFut, R, E>(
         &self,
-        key: &K,
+        key: &Q,
         produce: P,
         use_data: U,
     ) -> impl Future<Output = Result<R, E>> + Send
@@ -380,8 +423,8 @@ pub trait AsyncCache<K>: KeyedCache<K> {
         R: Send,
         E: Send,
     {
-        // The inner future is `Send` for every `K`. Wrapping it, instead of
-        // capturing `key`, keeps this method free of a `K: Sync` bound.
+        // The inner future is `Send` for every `Q`. Wrapping it, instead of
+        // capturing `key`, keeps this method free of a `Q: Sync` bound.
         let access = self.get_or_try_insert_with_buf(key, produce, use_data, |len| async move {
             Ok(vec![0u8; len])
         });
@@ -399,7 +442,7 @@ pub trait AsyncCache<K>: KeyedCache<K> {
     /// Asynchronous sibling of [`SyncCache::get_or_insert`].
     fn get_or_insert<P, PFut, U, UFut, R>(
         &self,
-        key: &K,
+        key: &Q,
         produce: P,
         use_data: U,
     ) -> impl Future<Output = io::Result<R>> + Send
@@ -416,7 +459,7 @@ pub trait AsyncCache<K>: KeyedCache<K> {
     /// Asynchronous sibling of [`SyncCache::get_or_try_fetch_with_buf`].
     fn get_or_try_fetch_with_buf<P, PFut, A, AFut, Buf, E>(
         &self,
-        key: &K,
+        key: &Q,
         produce: P,
         alloc_buf: A,
     ) -> impl Future<Output = Result<CachedSlice<Buf, Self::Backend>, AccessError<E>>> + Send
@@ -438,7 +481,7 @@ pub trait AsyncCache<K>: KeyedCache<K> {
     /// `tokio::task::spawn_blocking`) with zero extra copies.
     fn get_or_try_fetch<P, PFut, E>(
         &self,
-        key: &K,
+        key: &Q,
         produce: P,
     ) -> impl Future<Output = Result<CachedSlice<Vec<u8>, Self::Backend>, E>> + Send
     where
@@ -452,7 +495,7 @@ pub trait AsyncCache<K>: KeyedCache<K> {
     /// Asynchronous sibling of [`SyncCache::get_or_fetch`].
     fn get_or_fetch<P, PFut>(
         &self,
-        key: &K,
+        key: &Q,
         produce: P,
     ) -> impl Future<Output = io::Result<CachedSlice<Vec<u8>, Self::Backend>>> + Send
     where
@@ -469,7 +512,7 @@ pub trait AsyncCache<K>: KeyedCache<K> {
     /// production leaves nothing cached and wakes the other waiters.
     fn get_range_into_or_try_insert<P, PFut, E>(
         &self,
-        key: &K,
+        key: &Q,
         offset: usize,
         dst: &mut [u8],
         produce: P,
@@ -482,7 +525,7 @@ pub trait AsyncCache<K>: KeyedCache<K> {
     /// Asynchronous sibling of [`SyncCache::get_range_into_or_insert`].
     fn get_range_into_or_insert<P, PFut>(
         &self,
-        key: &K,
+        key: &Q,
         offset: usize,
         dst: &mut [u8],
         produce: P,
@@ -491,22 +534,22 @@ pub trait AsyncCache<K>: KeyedCache<K> {
         P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
         PFut: Future<Output = io::Result<PinnedBuf<Self::Backend>>> + Send,
     {
-        // The inner future is `Send` for every `K`. Wrapping it, instead of
-        // capturing `key`, keeps this method free of a `K: Sync` bound.
+        // The inner future is `Send` for every `Q`. Wrapping it, instead of
+        // capturing `key`, keeps this method free of a `Q: Sync` bound.
         let read = self.get_range_into_or_try_insert(key, offset, dst, produce);
         async move { read.await.map_err(io::Error::from) }
     }
 
     /// Asynchronous sibling of [`SyncCache::get`].
-    fn get(&self, key: &K) -> impl Future<Output = Option<Vec<u8>>> + Send;
+    fn get(&self, key: &Q) -> impl Future<Output = Option<Vec<u8>>> + Send;
 
     /// Asynchronous sibling of [`SyncCache::get_into`].
-    fn get_into(&self, key: &K, dst: &mut Vec<u8>) -> impl Future<Output = bool> + Send;
+    fn get_into(&self, key: &Q, dst: &mut Vec<u8>) -> impl Future<Output = bool> + Send;
 
     /// Asynchronous sibling of [`SyncCache::get_range`].
     fn get_range<Rg>(
         &self,
-        key: &K,
+        key: &Q,
         range: Rg,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, OutOfBounds>> + Send
     where
@@ -515,7 +558,7 @@ pub trait AsyncCache<K>: KeyedCache<K> {
     /// Asynchronous sibling of [`SyncCache::get_range_into`].
     fn get_range_into(
         &self,
-        key: &K,
+        key: &Q,
         offset: usize,
         dst: &mut [u8],
     ) -> impl Future<Output = Result<bool, OutOfBounds>> + Send;
@@ -572,32 +615,32 @@ pub mod blocking {
         }
     }
 
-    impl<K, C: KeyedCache<K>> KeyedCache<K> for View<'_, C> {
-        fn contains_key(&self, key: &K) -> bool {
+    impl<Q: ?Sized, C: KeyedCache<Q>> KeyedCache<Q> for View<'_, C> {
+        fn contains_key(&self, key: &Q) -> bool {
             self.0.contains_key(key)
         }
 
-        fn slice_len(&self, key: &K) -> Option<usize> {
+        fn slice_len(&self, key: &Q) -> Option<usize> {
             self.0.slice_len(key)
         }
 
-        fn remove(&self, key: &K) -> bool {
+        fn remove(&self, key: &Q) -> bool {
             self.0.remove(key)
         }
 
-        fn insert(&self, key: &K, data: &[u8]) -> io::Result<bool> {
+        fn insert(&self, key: &Q, data: &[u8]) -> io::Result<bool> {
             self.0.insert(key, data)
         }
 
-        fn insert_pinned(&self, key: &K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
+        fn insert_pinned(&self, key: &Q, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
             self.0.insert_pinned(key, buf)
         }
     }
 
-    impl<K, C: Cache<K>> Cache<K> for View<'_, C> {
+    impl<Q: ?Sized, C: Cache<Q>> Cache<Q> for View<'_, C> {
         fn get_or_try_insert_with_buf<P, U, A, Buf, R, E>(
             &self,
-            key: &K,
+            key: &Q,
             produce: P,
             use_data: U,
             alloc_buf: A,
@@ -614,7 +657,7 @@ pub mod blocking {
 
         fn get_range_into_or_try_insert<P, E>(
             &self,
-            key: &K,
+            key: &Q,
             offset: usize,
             dst: &mut [u8],
             produce: P,
@@ -626,15 +669,15 @@ pub mod blocking {
                 .get_range_into_or_try_insert(key, offset, dst, produce)
         }
 
-        fn get(&self, key: &K) -> Option<Vec<u8>> {
+        fn get(&self, key: &Q) -> Option<Vec<u8>> {
             self.0.get(key)
         }
 
-        fn get_into(&self, key: &K, dst: &mut Vec<u8>) -> bool {
+        fn get_into(&self, key: &Q, dst: &mut Vec<u8>) -> bool {
             self.0.get_into(key, dst)
         }
 
-        fn get_range<Rg>(&self, key: &K, range: Rg) -> Result<Option<Vec<u8>>, OutOfBounds>
+        fn get_range<Rg>(&self, key: &Q, range: Rg) -> Result<Option<Vec<u8>>, OutOfBounds>
         where
             Rg: RangeBounds<usize>,
         {
@@ -643,7 +686,7 @@ pub mod blocking {
 
         fn get_range_into(
             &self,
-            key: &K,
+            key: &Q,
             offset: usize,
             dst: &mut [u8],
         ) -> Result<bool, OutOfBounds> {
@@ -704,32 +747,32 @@ pub mod asynchronous {
         }
     }
 
-    impl<K, C: KeyedCache<K>> KeyedCache<K> for View<'_, C> {
-        fn contains_key(&self, key: &K) -> bool {
+    impl<Q: ?Sized, C: KeyedCache<Q>> KeyedCache<Q> for View<'_, C> {
+        fn contains_key(&self, key: &Q) -> bool {
             self.0.contains_key(key)
         }
 
-        fn slice_len(&self, key: &K) -> Option<usize> {
+        fn slice_len(&self, key: &Q) -> Option<usize> {
             self.0.slice_len(key)
         }
 
-        fn remove(&self, key: &K) -> bool {
+        fn remove(&self, key: &Q) -> bool {
             self.0.remove(key)
         }
 
-        fn insert(&self, key: &K, data: &[u8]) -> io::Result<bool> {
+        fn insert(&self, key: &Q, data: &[u8]) -> io::Result<bool> {
             self.0.insert(key, data)
         }
 
-        fn insert_pinned(&self, key: &K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
+        fn insert_pinned(&self, key: &Q, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
             self.0.insert_pinned(key, buf)
         }
     }
 
-    impl<K, C: Cache<K>> Cache<K> for View<'_, C> {
+    impl<Q: ?Sized, C: Cache<Q>> Cache<Q> for View<'_, C> {
         fn get_or_try_insert_with_buf<P, PFut, U, UFut, A, AFut, Buf, R, E>(
             &self,
-            key: &K,
+            key: &Q,
             produce: P,
             use_data: U,
             alloc_buf: A,
@@ -751,7 +794,7 @@ pub mod asynchronous {
 
         fn get_range_into_or_try_insert<P, PFut, E>(
             &self,
-            key: &K,
+            key: &Q,
             offset: usize,
             dst: &mut [u8],
             produce: P,
@@ -765,17 +808,17 @@ pub mod asynchronous {
                 .get_range_into_or_try_insert(key, offset, dst, produce)
         }
 
-        fn get(&self, key: &K) -> impl Future<Output = Option<Vec<u8>>> + Send {
+        fn get(&self, key: &Q) -> impl Future<Output = Option<Vec<u8>>> + Send {
             self.0.get(key)
         }
 
-        fn get_into(&self, key: &K, dst: &mut Vec<u8>) -> impl Future<Output = bool> + Send {
+        fn get_into(&self, key: &Q, dst: &mut Vec<u8>) -> impl Future<Output = bool> + Send {
             self.0.get_into(key, dst)
         }
 
         fn get_range<Rg>(
             &self,
-            key: &K,
+            key: &Q,
             range: Rg,
         ) -> impl Future<Output = Result<Option<Vec<u8>>, OutOfBounds>> + Send
         where
@@ -786,7 +829,7 @@ pub mod asynchronous {
 
         fn get_range_into(
             &self,
-            key: &K,
+            key: &Q,
             offset: usize,
             dst: &mut [u8],
         ) -> impl Future<Output = Result<bool, OutOfBounds>> + Send {
@@ -825,24 +868,24 @@ macro_rules! delegate_concurrent_cache {
 
 macro_rules! delegate_keyed_cache {
     ($($wrapper:tt)+) => {
-        impl<K, C: KeyedCache<K> + ?Sized> KeyedCache<K> for $($wrapper)+ {
-            fn contains_key(&self, key: &K) -> bool {
+        impl<Q: ?Sized, C: KeyedCache<Q> + ?Sized> KeyedCache<Q> for $($wrapper)+ {
+            fn contains_key(&self, key: &Q) -> bool {
                 (**self).contains_key(key)
             }
 
-            fn slice_len(&self, key: &K) -> Option<usize> {
+            fn slice_len(&self, key: &Q) -> Option<usize> {
                 (**self).slice_len(key)
             }
 
-            fn remove(&self, key: &K) -> bool {
+            fn remove(&self, key: &Q) -> bool {
                 (**self).remove(key)
             }
 
-            fn insert(&self, key: &K, data: &[u8]) -> io::Result<bool> {
+            fn insert(&self, key: &Q, data: &[u8]) -> io::Result<bool> {
                 (**self).insert(key, data)
             }
 
-            fn insert_pinned(&self, key: &K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
+            fn insert_pinned(&self, key: &Q, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
                 (**self).insert_pinned(key, buf)
             }
         }
@@ -851,10 +894,10 @@ macro_rules! delegate_keyed_cache {
 
 macro_rules! delegate_sync_cache {
     ($($wrapper:tt)+) => {
-        impl<K, C: SyncCache<K> + ?Sized> SyncCache<K> for $($wrapper)+ {
+        impl<Q: ?Sized, C: SyncCache<Q> + ?Sized> SyncCache<Q> for $($wrapper)+ {
             fn get_or_try_insert_with_buf<P, U, A, Buf, R, E>(
                 &self,
-                key: &K,
+                key: &Q,
                 produce: P,
                 use_data: U,
                 alloc_buf: A,
@@ -870,7 +913,7 @@ macro_rules! delegate_sync_cache {
 
             fn get_range_into_or_try_insert<P, E>(
                 &self,
-                key: &K,
+                key: &Q,
                 offset: usize,
                 dst: &mut [u8],
                 produce: P,
@@ -881,15 +924,15 @@ macro_rules! delegate_sync_cache {
                 (**self).get_range_into_or_try_insert(key, offset, dst, produce)
             }
 
-            fn get(&self, key: &K) -> Option<Vec<u8>> {
+            fn get(&self, key: &Q) -> Option<Vec<u8>> {
                 (**self).get(key)
             }
 
-            fn get_into(&self, key: &K, dst: &mut Vec<u8>) -> bool {
+            fn get_into(&self, key: &Q, dst: &mut Vec<u8>) -> bool {
                 (**self).get_into(key, dst)
             }
 
-            fn get_range<Rg>(&self, key: &K, range: Rg) -> Result<Option<Vec<u8>>, OutOfBounds>
+            fn get_range<Rg>(&self, key: &Q, range: Rg) -> Result<Option<Vec<u8>>, OutOfBounds>
             where
                 Rg: RangeBounds<usize>,
             {
@@ -898,7 +941,7 @@ macro_rules! delegate_sync_cache {
 
             fn get_range_into(
                 &self,
-                key: &K,
+                key: &Q,
                 offset: usize,
                 dst: &mut [u8],
             ) -> Result<bool, OutOfBounds> {
@@ -910,10 +953,10 @@ macro_rules! delegate_sync_cache {
 
 macro_rules! delegate_async_cache {
     ($($wrapper:tt)+) => {
-        impl<K, C: AsyncCache<K> + ?Sized> AsyncCache<K> for $($wrapper)+ {
+        impl<Q: ?Sized, C: AsyncCache<Q> + ?Sized> AsyncCache<Q> for $($wrapper)+ {
             fn get_or_try_insert_with_buf<P, PFut, U, UFut, A, AFut, Buf, R, E>(
                 &self,
-                key: &K,
+                key: &Q,
                 produce: P,
                 use_data: U,
                 alloc_buf: A,
@@ -934,7 +977,7 @@ macro_rules! delegate_async_cache {
 
             fn get_range_into_or_try_insert<P, PFut, E>(
                 &self,
-                key: &K,
+                key: &Q,
                 offset: usize,
                 dst: &mut [u8],
                 produce: P,
@@ -947,17 +990,17 @@ macro_rules! delegate_async_cache {
                 (**self).get_range_into_or_try_insert(key, offset, dst, produce)
             }
 
-            fn get(&self, key: &K) -> impl Future<Output = Option<Vec<u8>>> + Send {
+            fn get(&self, key: &Q) -> impl Future<Output = Option<Vec<u8>>> + Send {
                 (**self).get(key)
             }
 
-            fn get_into(&self, key: &K, dst: &mut Vec<u8>) -> impl Future<Output = bool> + Send {
+            fn get_into(&self, key: &Q, dst: &mut Vec<u8>) -> impl Future<Output = bool> + Send {
                 (**self).get_into(key, dst)
             }
 
             fn get_range<Rg>(
                 &self,
-                key: &K,
+                key: &Q,
                 range: Rg,
             ) -> impl Future<Output = Result<Option<Vec<u8>>, OutOfBounds>> + Send
             where
@@ -968,7 +1011,7 @@ macro_rules! delegate_async_cache {
 
             fn get_range_into(
                 &self,
-                key: &K,
+                key: &Q,
                 offset: usize,
                 dst: &mut [u8],
             ) -> impl Future<Output = Result<bool, OutOfBounds>> + Send {

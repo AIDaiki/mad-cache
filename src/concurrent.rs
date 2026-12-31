@@ -46,10 +46,10 @@
 //! use mad_cache::Policy;
 //! use mad_cache::concurrent::{HashCache, SyncCache};
 //!
-//! let cache = HashCache::<&str>::new(Policy::NoEviction);
+//! let cache = HashCache::<String>::new(Policy::NoEviction);
 //! let sum = cache
 //!     .get_or_try_insert_with_buf(
-//!         &"blob",
+//!         "blob",
 //!         |alloc| {
 //!             let mut buf = alloc.alloc(16)?;
 //!             buf.fill(3);
@@ -101,8 +101,9 @@
 //! executor thread while it waits, which deadlocks if the producer needs
 //! that thread; use [`AsyncCache`] there.
 //!
-//! The key's `Hash`, `Eq`, `Ord`, `Clone`, and `Drop` implementations and the
-//! hasher may run under internal locks and must not use the cache.
+//! The key's `Hash`, `Eq`, `Ord`, `Borrow`, `ToOwned`, `Clone`, and `Drop`
+//! implementations and the hasher may run under internal locks and must not
+//! use the cache.
 
 #![forbid(unsafe_code)]
 
@@ -120,6 +121,7 @@ pub use traits::{AsyncCache, ConcurrentCache, KeyedCache, SyncCache, asynchronou
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Borrow;
     use std::collections::hash_map::RandomState;
     use std::future::Future;
     use std::io;
@@ -1005,37 +1007,29 @@ mod tests {
         );
 
         let mut buf = Vec::new();
-        assert!(h.blocking().get_into(&"k1".into(), &mut buf));
+        assert!(h.blocking().get_into("k1", &mut buf));
         assert_eq!(buf, b"mirror-api");
-        assert!(block_on(h.asynchronous().get_into(&"k2".into(), &mut buf)));
+        assert!(block_on(h.asynchronous().get_into("k2", &mut buf)));
         assert_eq!(buf, b"mirror-api");
 
         let mut sub = [0u8; 6];
-        assert_eq!(
-            h.blocking().get_range_into(&"k1".into(), 0, &mut sub),
-            Ok(true)
-        );
+        assert_eq!(h.blocking().get_range_into("k1", 0, &mut sub), Ok(true));
         assert_eq!(&sub, b"mirror");
         assert_eq!(
-            block_on(
-                h.asynchronous()
-                    .get_range_into(&"k1".into(), 7, &mut sub[..3])
-            ),
+            block_on(h.asynchronous().get_range_into("k1", 7, &mut sub[..3])),
             Ok(true)
         );
         assert_eq!(&sub[..3], b"api");
 
         assert!(
             h.blocking()
-                .try_insert_with(&"k3".into(), |alloc| alloc.from_slice(b"via-sync"))
+                .try_insert_with("k3", |alloc| alloc.from_slice(b"via-sync"))
                 .unwrap()
         );
         assert!(
             block_on(
                 h.asynchronous()
-                    .try_insert_with(&"k4".into(), |alloc| async move {
-                        alloc.from_slice(b"via-async")
-                    })
+                    .try_insert_with("k4", |alloc| async move { alloc.from_slice(b"via-async") })
             )
             .unwrap()
         );
@@ -1258,7 +1252,8 @@ mod tests {
         assert_eq!(tree.slice_len(b"b".as_slice()), Some(4));
         tree.check_invariants();
 
-        // The sibling traits take `&K`, in the same code for both flavors.
+        // The sibling traits take the key in the form that a bound names,
+        // in the same code for both flavors.
         fn fill_sync<C: blocking::Cache<String>>(cache: &C, key: &String) -> io::Result<bool> {
             Ok(cache.insert(key, b"one")?
                 && cache.insert_pinned(key, cache.alloc_buf(2)?)?
@@ -1359,6 +1354,130 @@ mod tests {
         assert_eq!(refill(&tree.blocking(), &7).unwrap(), 4 + 1);
         assert_eq!(usage(&tree), (1, 4, false));
         tree.check_invariants();
+    }
+
+    #[test]
+    fn sibling_traits_take_any_borrowed_form_of_the_key() {
+        // Generic code names the form of the key that it passes...
+        fn load<C: blocking::Cache<str>>(cache: &C, name: &str) -> io::Result<Vec<u8>> {
+            let data = cache.get_or_fetch(name, |alloc| alloc.from_slice(name.as_bytes()))?;
+            Ok(data.to_vec())
+        }
+
+        async fn load_async<C: asynchronous::Cache<str>>(
+            cache: &C,
+            name: &str,
+        ) -> io::Result<Vec<u8>> {
+            let bytes = name.as_bytes().to_vec();
+            let data = cache
+                .get_or_fetch(name, |alloc| async move { alloc.from_slice(&bytes) })
+                .await?;
+            Ok(data.to_vec())
+        }
+
+        // ...and may name several of them: the argument picks the form, and
+        // whatever takes no key is the same for every form.
+        fn refill<C>(cache: &C, name: &str) -> io::Result<(Option<usize>, Option<usize>, usize)>
+        where
+            C: blocking::Cache<String> + blocking::Cache<str>,
+        {
+            let owned = name.to_owned();
+            let buf: PinnedBuf<C::Backend> = cache.alloc_buf(2)?;
+            cache.insert_pinned(name, buf)?;
+            Ok((cache.slice_len(&owned), cache.slice_len(name), cache.len()))
+        }
+
+        let hash = Arc::new(HashCache::<String>::new(Policy::NoEviction));
+        assert_eq!(load(&hash, "alpha").unwrap(), b"alpha");
+        assert_eq!(load(&hash.blocking(), "beta").unwrap(), b"beta");
+        let loaded = block_on(assert_send_future(load_async(
+            &hash.asynchronous(),
+            "gamma",
+        )));
+        assert_eq!(loaded.unwrap(), b"gamma");
+        assert_eq!(refill(&hash, "beta").unwrap(), (Some(2), Some(2), 3));
+
+        // A view or an `Arc` of a concrete cache takes every form as it is.
+        let owned = String::from("alpha");
+        let (sync, asynchronous) = (hash.blocking(), hash.asynchronous());
+        assert_eq!(sync.get(&owned).as_deref(), Some(&b"alpha"[..]));
+        assert_eq!(sync.get("alpha").as_deref(), Some(&b"alpha"[..]));
+        let read = block_on(asynchronous.get(&owned));
+        assert_eq!(read.as_deref(), Some(&b"alpha"[..]));
+        let read = block_on(asynchronous.get("gamma"));
+        assert_eq!(read.as_deref(), Some(&b"gamma"[..]));
+        assert!(hash.contains_key(&owned) && hash.contains_key("gamma"));
+        assert!(asynchronous.insert("delta", b"four").unwrap());
+        let mut part = [0u8; 2];
+        sync.get_range_into_or_insert("delta", 2, &mut part, |_| unreachable!("cached"))
+            .unwrap();
+        assert_eq!(&part, b"ur");
+        assert!(sync.remove("delta"));
+        assert_eq!(hash.len(), 3);
+        hash.check_invariants();
+
+        // The ordered cache asks `Ord` of a form, and no `Hash`.
+        let tree = BTreeCache::<Vec<u8>>::new(Policy::Lru(Limits::entries(4)));
+        let sync = tree.blocking();
+        let len = sync.get_or_insert(
+            &b"raw"[..],
+            |alloc| alloc.from_slice(b"bytes"),
+            |data| data.len(),
+        );
+        assert_eq!(len.unwrap(), 5);
+        assert_eq!(sync.get(&b"raw".to_vec()).as_deref(), Some(&b"bytes"[..]));
+        assert_eq!(sync.slice_len(&b"raw"[..]), Some(5));
+        tree.check_invariants();
+
+        // A form that is not the key type makes an owned key on a miss only.
+        static OWNED: AtomicUsize = AtomicUsize::new(0);
+        static CLONES: AtomicUsize = AtomicUsize::new(0);
+        #[derive(PartialEq, Eq, Hash)]
+        struct Id(u32);
+        #[derive(PartialEq, Eq, Hash)]
+        struct Key(Id);
+        impl Clone for Key {
+            fn clone(&self) -> Self {
+                CLONES.fetch_add(1, Ordering::SeqCst);
+                Self(Id(self.0.0))
+            }
+        }
+        impl Borrow<Id> for Key {
+            fn borrow(&self) -> &Id {
+                &self.0
+            }
+        }
+        impl ToOwned for Id {
+            type Owned = Key;
+            fn to_owned(&self) -> Key {
+                OWNED.fetch_add(1, Ordering::SeqCst);
+                Key(Id(self.0))
+            }
+        }
+        let counts = || (OWNED.load(Ordering::SeqCst), CLONES.load(Ordering::SeqCst));
+
+        let counted = HashCache::<Key>::new(Policy::NoEviction);
+        let sync = counted.blocking();
+        let id = Id(7);
+        let len = sync.get_or_insert(&id, |alloc| alloc.from_slice(b"seven"), |data| data.len());
+        assert_eq!(len.unwrap(), 5);
+        let on_miss = counts();
+        assert_eq!(on_miss.0, 1);
+
+        let len = sync.get_or_insert(&id, |_| unreachable!("cached"), |data| data.len());
+        assert_eq!(len.unwrap(), 5);
+        assert_eq!(sync.get(&id).as_deref(), Some(&b"seven"[..]));
+        sync.get_range_into_or_insert(&id, 3, &mut part, |_| unreachable!("cached"))
+            .unwrap();
+        assert_eq!(&part, b"en");
+        assert!(sync.contains_key(&id));
+        let read = block_on(counted.asynchronous().get(&id));
+        assert_eq!(read.as_deref(), Some(&b"seven"[..]));
+        assert_eq!(counts(), on_miss);
+
+        // The key type itself is one of the forms.
+        assert_eq!(sync.slice_len(&Key(Id(7))), Some(5));
+        counted.check_invariants();
     }
 
     #[test]

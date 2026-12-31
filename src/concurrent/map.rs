@@ -915,42 +915,44 @@ where
     }
 }
 
-impl<K, S, B> KeyedCache<K> for HashCache<K, S, B>
+impl<K, Q, S, B> KeyedCache<Q> for HashCache<K, S, B>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
+    K: Borrow<Q> + Eq + Hash + Clone + Send + Sync + 'static,
+    Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
     S: BuildHasher + Send + Sync + 'static,
     B: Backend + 'static,
 {
-    fn contains_key(&self, key: &K) -> bool {
+    fn contains_key(&self, key: &Q) -> bool {
         HashCache::contains_key(self, key)
     }
 
-    fn slice_len(&self, key: &K) -> Option<usize> {
+    fn slice_len(&self, key: &Q) -> Option<usize> {
         HashCache::slice_len(self, key)
     }
 
-    fn remove(&self, key: &K) -> bool {
+    fn remove(&self, key: &Q) -> bool {
         HashCache::remove(self, key)
     }
 
-    fn insert(&self, key: &K, data: &[u8]) -> io::Result<bool> {
+    fn insert(&self, key: &Q, data: &[u8]) -> io::Result<bool> {
         HashCache::insert(self, key, data)
     }
 
-    fn insert_pinned(&self, key: &K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
+    fn insert_pinned(&self, key: &Q, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
         HashCache::insert_pinned(self, key, buf)
     }
 }
 
-impl<K, S, B> SyncCache<K> for HashCache<K, S, B>
+impl<K, Q, S, B> SyncCache<Q> for HashCache<K, S, B>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
+    K: Borrow<Q> + Eq + Hash + Clone + Send + Sync + 'static,
+    Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
     S: BuildHasher + Send + Sync + 'static,
     B: Backend + 'static,
 {
     fn get_or_try_insert_with_buf<P, U, A, Buf, R, E>(
         &self,
-        key: &K,
+        key: &Q,
         produce: P,
         use_data: U,
         alloc_buf: A,
@@ -966,7 +968,7 @@ where
 
     fn get_range_into_or_try_insert<P, E>(
         &self,
-        key: &K,
+        key: &Q,
         offset: usize,
         dst: &mut [u8],
         produce: P,
@@ -977,35 +979,36 @@ where
         run_range_sync(&self.core, key, offset, dst, produce)
     }
 
-    fn get(&self, key: &K) -> Option<Vec<u8>> {
+    fn get(&self, key: &Q) -> Option<Vec<u8>> {
         get_sync(&self.core, key)
     }
 
-    fn get_into(&self, key: &K, dst: &mut Vec<u8>) -> bool {
+    fn get_into(&self, key: &Q, dst: &mut Vec<u8>) -> bool {
         get_into_sync(&self.core, key, dst)
     }
 
-    fn get_range<Rg>(&self, key: &K, range: Rg) -> Result<Option<Vec<u8>>, OutOfBounds>
+    fn get_range<Rg>(&self, key: &Q, range: Rg) -> Result<Option<Vec<u8>>, OutOfBounds>
     where
         Rg: RangeBounds<usize>,
     {
         get_range_sync(&self.core, key, range)
     }
 
-    fn get_range_into(&self, key: &K, offset: usize, dst: &mut [u8]) -> Result<bool, OutOfBounds> {
+    fn get_range_into(&self, key: &Q, offset: usize, dst: &mut [u8]) -> Result<bool, OutOfBounds> {
         get_range_into_sync(&self.core, key, offset, dst)
     }
 }
 
-impl<K, S, B> AsyncCache<K> for HashCache<K, S, B>
+impl<K, Q, S, B> AsyncCache<Q> for HashCache<K, S, B>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
+    K: Borrow<Q> + Eq + Hash + Clone + Send + Sync + 'static,
+    Q: Eq + Hash + ToOwned<Owned = K> + Sync + ?Sized,
     S: BuildHasher + Send + Sync + 'static,
     B: Backend + 'static,
 {
     fn get_or_try_insert_with_buf<P, PFut, U, UFut, A, AFut, Buf, R, E>(
         &self,
-        key: &K,
+        key: &Q,
         produce: P,
         use_data: U,
         alloc_buf: A,
@@ -1026,7 +1029,7 @@ where
 
     fn get_range_into_or_try_insert<P, PFut, E>(
         &self,
-        key: &K,
+        key: &Q,
         offset: usize,
         dst: &mut [u8],
         produce: P,
@@ -1039,17 +1042,17 @@ where
         run_range_async(&self.core, key, offset, dst, produce)
     }
 
-    fn get(&self, key: &K) -> impl Future<Output = Option<Vec<u8>>> + Send {
+    fn get(&self, key: &Q) -> impl Future<Output = Option<Vec<u8>>> + Send {
         get_async(&self.core, key)
     }
 
-    fn get_into(&self, key: &K, dst: &mut Vec<u8>) -> impl Future<Output = bool> + Send {
+    fn get_into(&self, key: &Q, dst: &mut Vec<u8>) -> impl Future<Output = bool> + Send {
         get_into_async(&self.core, key, dst)
     }
 
     fn get_range<Rg>(
         &self,
-        key: &K,
+        key: &Q,
         range: Rg,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, OutOfBounds>> + Send
     where
@@ -1060,7 +1063,7 @@ where
 
     fn get_range_into(
         &self,
-        key: &K,
+        key: &Q,
         offset: usize,
         dst: &mut [u8],
     ) -> impl Future<Output = Result<bool, OutOfBounds>> + Send {
@@ -1277,40 +1280,42 @@ where
     }
 }
 
-impl<K, B> KeyedCache<K> for BTreeCache<K, B>
+impl<K, Q, B> KeyedCache<Q> for BTreeCache<K, B>
 where
-    K: Ord + Clone + Send + Sync + 'static,
+    K: Borrow<Q> + Ord + Clone + Send + Sync + 'static,
+    Q: Ord + ToOwned<Owned = K> + ?Sized,
     B: Backend + 'static,
 {
-    fn contains_key(&self, key: &K) -> bool {
+    fn contains_key(&self, key: &Q) -> bool {
         BTreeCache::contains_key(self, key)
     }
 
-    fn slice_len(&self, key: &K) -> Option<usize> {
+    fn slice_len(&self, key: &Q) -> Option<usize> {
         BTreeCache::slice_len(self, key)
     }
 
-    fn remove(&self, key: &K) -> bool {
+    fn remove(&self, key: &Q) -> bool {
         BTreeCache::remove(self, key)
     }
 
-    fn insert(&self, key: &K, data: &[u8]) -> io::Result<bool> {
+    fn insert(&self, key: &Q, data: &[u8]) -> io::Result<bool> {
         BTreeCache::insert(self, key, data)
     }
 
-    fn insert_pinned(&self, key: &K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
+    fn insert_pinned(&self, key: &Q, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
         BTreeCache::insert_pinned(self, key, buf)
     }
 }
 
-impl<K, B> SyncCache<K> for BTreeCache<K, B>
+impl<K, Q, B> SyncCache<Q> for BTreeCache<K, B>
 where
-    K: Ord + Clone + Send + Sync + 'static,
+    K: Borrow<Q> + Ord + Clone + Send + Sync + 'static,
+    Q: Ord + ToOwned<Owned = K> + ?Sized,
     B: Backend + 'static,
 {
     fn get_or_try_insert_with_buf<P, U, A, Buf, R, E>(
         &self,
-        key: &K,
+        key: &Q,
         produce: P,
         use_data: U,
         alloc_buf: A,
@@ -1326,7 +1331,7 @@ where
 
     fn get_range_into_or_try_insert<P, E>(
         &self,
-        key: &K,
+        key: &Q,
         offset: usize,
         dst: &mut [u8],
         produce: P,
@@ -1337,34 +1342,35 @@ where
         run_range_sync(&self.core, key, offset, dst, produce)
     }
 
-    fn get(&self, key: &K) -> Option<Vec<u8>> {
+    fn get(&self, key: &Q) -> Option<Vec<u8>> {
         get_sync(&self.core, key)
     }
 
-    fn get_into(&self, key: &K, dst: &mut Vec<u8>) -> bool {
+    fn get_into(&self, key: &Q, dst: &mut Vec<u8>) -> bool {
         get_into_sync(&self.core, key, dst)
     }
 
-    fn get_range<Rg>(&self, key: &K, range: Rg) -> Result<Option<Vec<u8>>, OutOfBounds>
+    fn get_range<Rg>(&self, key: &Q, range: Rg) -> Result<Option<Vec<u8>>, OutOfBounds>
     where
         Rg: RangeBounds<usize>,
     {
         get_range_sync(&self.core, key, range)
     }
 
-    fn get_range_into(&self, key: &K, offset: usize, dst: &mut [u8]) -> Result<bool, OutOfBounds> {
+    fn get_range_into(&self, key: &Q, offset: usize, dst: &mut [u8]) -> Result<bool, OutOfBounds> {
         get_range_into_sync(&self.core, key, offset, dst)
     }
 }
 
-impl<K, B> AsyncCache<K> for BTreeCache<K, B>
+impl<K, Q, B> AsyncCache<Q> for BTreeCache<K, B>
 where
-    K: Ord + Clone + Send + Sync + 'static,
+    K: Borrow<Q> + Ord + Clone + Send + Sync + 'static,
+    Q: Ord + ToOwned<Owned = K> + Sync + ?Sized,
     B: Backend + 'static,
 {
     fn get_or_try_insert_with_buf<P, PFut, U, UFut, A, AFut, Buf, R, E>(
         &self,
-        key: &K,
+        key: &Q,
         produce: P,
         use_data: U,
         alloc_buf: A,
@@ -1385,7 +1391,7 @@ where
 
     fn get_range_into_or_try_insert<P, PFut, E>(
         &self,
-        key: &K,
+        key: &Q,
         offset: usize,
         dst: &mut [u8],
         produce: P,
@@ -1398,17 +1404,17 @@ where
         run_range_async(&self.core, key, offset, dst, produce)
     }
 
-    fn get(&self, key: &K) -> impl Future<Output = Option<Vec<u8>>> + Send {
+    fn get(&self, key: &Q) -> impl Future<Output = Option<Vec<u8>>> + Send {
         get_async(&self.core, key)
     }
 
-    fn get_into(&self, key: &K, dst: &mut Vec<u8>) -> impl Future<Output = bool> + Send {
+    fn get_into(&self, key: &Q, dst: &mut Vec<u8>) -> impl Future<Output = bool> + Send {
         get_into_async(&self.core, key, dst)
     }
 
     fn get_range<Rg>(
         &self,
-        key: &K,
+        key: &Q,
         range: Rg,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, OutOfBounds>> + Send
     where
@@ -1419,7 +1425,7 @@ where
 
     fn get_range_into(
         &self,
-        key: &K,
+        key: &Q,
         offset: usize,
         dst: &mut [u8],
     ) -> impl Future<Output = Result<bool, OutOfBounds>> + Send {
