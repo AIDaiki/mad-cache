@@ -766,15 +766,28 @@ where
 
     /// Copies `data` into discardable memory under `key`, replacing any
     /// existing entry.
-    pub fn insert(&self, key: K, data: &[u8]) -> io::Result<bool> {
+    ///
+    /// The key is borrowed, and the cache stores its own copy of it.
+    pub fn insert<Q>(&self, key: &Q, data: &[u8]) -> io::Result<bool>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
+    {
+        let key = key.to_owned();
         self.core
             .insert_using(key, data.len(), || B::new(data).map(B::into_shared))
     }
 
     /// Seals `buf` into discardable memory and installs it under `key`,
     /// replacing any existing entry.
-    pub fn insert_pinned(&self, key: K, buf: PinnedBuf<B>) -> io::Result<bool> {
-        self.core.insert_pinned(key, buf)
+    ///
+    /// The key is borrowed, and the cache stores its own copy of it.
+    pub fn insert_pinned<Q>(&self, key: &Q, buf: PinnedBuf<B>) -> io::Result<bool>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
+    {
+        self.core.insert_pinned(key.to_owned(), buf)
     }
 
     #[cfg(test)]
@@ -891,11 +904,11 @@ where
         HashCache::clear(self);
     }
 
-    fn insert(&self, key: K, data: &[u8]) -> io::Result<bool> {
+    fn insert(&self, key: &K, data: &[u8]) -> io::Result<bool> {
         HashCache::insert(self, key, data)
     }
 
-    fn insert_pinned(&self, key: K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
+    fn insert_pinned(&self, key: &K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
         HashCache::insert_pinned(self, key, buf)
     }
 }
@@ -1152,15 +1165,28 @@ where
 
     /// Copies `data` into discardable memory under `key`, replacing any
     /// existing entry.
-    pub fn insert(&self, key: K, data: &[u8]) -> io::Result<bool> {
+    ///
+    /// The key is borrowed, and the cache stores its own copy of it.
+    pub fn insert<Q>(&self, key: &Q, data: &[u8]) -> io::Result<bool>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ToOwned<Owned = K> + ?Sized,
+    {
+        let key = key.to_owned();
         self.core
             .insert_using(key, data.len(), || B::new(data).map(B::into_shared))
     }
 
     /// Seals `buf` into discardable memory and installs it under `key`,
     /// replacing any existing entry.
-    pub fn insert_pinned(&self, key: K, buf: PinnedBuf<B>) -> io::Result<bool> {
-        self.core.insert_pinned(key, buf)
+    ///
+    /// The key is borrowed, and the cache stores its own copy of it.
+    pub fn insert_pinned<Q>(&self, key: &Q, buf: PinnedBuf<B>) -> io::Result<bool>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ToOwned<Owned = K> + ?Sized,
+    {
+        self.core.insert_pinned(key.to_owned(), buf)
     }
 
     #[cfg(test)]
@@ -1233,11 +1259,11 @@ where
         BTreeCache::clear(self);
     }
 
-    fn insert(&self, key: K, data: &[u8]) -> io::Result<bool> {
+    fn insert(&self, key: &K, data: &[u8]) -> io::Result<bool> {
         BTreeCache::insert(self, key, data)
     }
 
-    fn insert_pinned(&self, key: K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
+    fn insert_pinned(&self, key: &K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
         BTreeCache::insert_pinned(self, key, buf)
     }
 }

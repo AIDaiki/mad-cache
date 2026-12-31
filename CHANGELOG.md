@@ -8,6 +8,14 @@
   `get_or_fetch`) take the key as `&K` instead of `K`, as the range reads do.
   A hit no longer needs an owned key, and a miss clones the key to store it.
   The provided methods of `AsyncCache` no longer require `K: Send`.
+* **Breaking:** `insert`, `insert_pinned`, and `try_insert_with` of the
+  concurrent caches borrow the key as well. The `ConcurrentCache`,
+  `SyncCache`, and `AsyncCache` traits take `&K`. The inherent `insert` and
+  `insert_pinned` of `concurrent::HashCache`, `concurrent::BTreeCache`, and
+  `concurrent::DashCache` take `&Q` with `Q: ToOwned<Owned = K>`, so a
+  `String`-keyed cache accepts `cache.insert("name", data)`. The cache stores
+  its own copy of the key. The asynchronous `try_insert_with` requires
+  `K: Sync` instead of `K: Send`.
 
 ## 0.1.2
 

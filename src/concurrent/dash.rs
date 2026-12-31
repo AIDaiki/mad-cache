@@ -718,7 +718,14 @@ where
 
     /// Copies `data` into discardable memory under `key`, replacing any
     /// existing entry.
-    pub fn insert(&self, key: K, data: &[u8]) -> io::Result<bool> {
+    ///
+    /// The key is borrowed, and the cache stores its own copy of it.
+    pub fn insert<Q>(&self, key: &Q, data: &[u8]) -> io::Result<bool>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
+    {
+        let key = key.to_owned();
         self.table
             .core
             .insert_using(key, data.len(), || B::new(data).map(B::into_shared))
@@ -726,8 +733,14 @@ where
 
     /// Seals `buf` into discardable memory and installs it under `key`,
     /// replacing any existing entry.
-    pub fn insert_pinned(&self, key: K, buf: PinnedBuf<B>) -> io::Result<bool> {
-        self.table.core.insert_pinned(key, buf)
+    ///
+    /// The key is borrowed, and the cache stores its own copy of it.
+    pub fn insert_pinned<Q>(&self, key: &Q, buf: PinnedBuf<B>) -> io::Result<bool>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
+    {
+        self.table.core.insert_pinned(key.to_owned(), buf)
     }
 
     #[cfg(test)]
@@ -794,11 +807,11 @@ where
         DashCache::clear(self);
     }
 
-    fn insert(&self, key: K, data: &[u8]) -> io::Result<bool> {
+    fn insert(&self, key: &K, data: &[u8]) -> io::Result<bool> {
         DashCache::insert(self, key, data)
     }
 
-    fn insert_pinned(&self, key: K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
+    fn insert_pinned(&self, key: &K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
         DashCache::insert_pinned(self, key, buf)
     }
 }
@@ -1048,6 +1061,33 @@ mod tests {
             None
         );
         assert!(cache.is_empty());
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn dash_cache_inserts_borrow_the_key_in_any_borrowed_form() {
+        // The inherent methods take any borrowed form of the key, and the
+        // trait methods, which an `Arc` resolves to, take `&K`.
+        let cache = Arc::new(DashCache::<String>::new(Policy::Lru(Limits::entries(4))));
+        let key = String::from("by-ref");
+        assert!((*cache).insert("direct", b"dash-direct").unwrap());
+        assert!(cache.insert(&key, b"dash-by-ref").unwrap());
+        let pinned = PinnedBuf::from_slice(b"dash-pinned").unwrap();
+        assert!((*cache).insert_pinned("pinned", pinned).unwrap());
+        assert!(
+            cache
+                .blocking()
+                .try_insert_with(&key, |alloc| alloc.from_slice(b"dash-replaced"))
+                .unwrap()
+        );
+
+        assert_eq!((*cache).slice_len("direct"), Some(11));
+        assert_eq!((*cache).slice_len("pinned"), Some(11));
+        assert_eq!(
+            cache.blocking().get(&key).as_deref(),
+            Some(b"dash-replaced".as_slice())
+        );
+        assert_eq!(cache.len(), 3);
         cache.check_invariants();
     }
 

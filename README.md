@@ -235,8 +235,10 @@ sibling traits (`SyncCache` / `blocking::Cache` and `AsyncCache` /
 * Direct `get`, `get_into`, `get_range`, `get_range_into`, `insert`,
   `insert_pinned`, and `try_insert_with`.
 
-The `get_or_*` methods borrow the key, as the lookups do: a hit needs no
-owned key, and a miss clones the key to store it.
+All these methods borrow the key. A `get_or_*` hit needs no owned key, and a
+miss or an insert clones the key to store it. The traits take `&K`. The
+inherent `insert` and `insert_pinned` of the concrete caches also accept other
+borrowed forms of the key, such as a `&str` for a `String` key.
 
 The callbacks above always work on a whole entry. To take a small part out of
 a large one, such as one file of an unpacked solid archive, use a range read

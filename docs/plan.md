@@ -126,9 +126,11 @@ documented in [ideas.md](ideas.md).
   of both sibling traits (D23). Done: "Borrow the key in the single-flight
   methods of concurrent caches"
   (I33c9f4ce4edb63328fe1ea77f1c57856a4c152492e302dec04861a9adee2bcbe).
-- [ ] **4.3.** Borrow the key in `insert`, `insert_pinned`, and
+- [x] **4.3.** Borrow the key in `insert`, `insert_pinned`, and
   `try_insert_with` of the concurrent caches: `&K` in the traits and `&Q` in
-  the inherent methods (D23).
+  the inherent methods (D23). Done: "Borrow the key in the insert methods of
+  concurrent caches"
+  (Ibad7a84f4b27d18935b3b9a676e00f6534c5dbec9b0d81a350fd3e060cfb7b5d).
 - [ ] **4.4.** Borrow the key (`&Q`) in `insert`, `insert_with`, and
   `try_insert_with` of `HashCache` and `BTreeCache`, storing the old key
   again when an entry is replaced (D23).

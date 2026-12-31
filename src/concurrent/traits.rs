@@ -77,11 +77,15 @@ pub trait ConcurrentCache<K>: Send + Sync {
 
     /// Copies `data` into discardable memory under `key`, replacing any
     /// existing entry. All allocation and copying occur outside cache locks.
-    fn insert(&self, key: K, data: &[u8]) -> io::Result<bool>;
+    ///
+    /// The key is borrowed, and the cache stores a clone of it.
+    fn insert(&self, key: &K, data: &[u8]) -> io::Result<bool>;
 
     /// Seals `buf` into discardable memory and installs it under `key`,
     /// replacing any existing entry. Sealing occurs outside cache locks.
-    fn insert_pinned(&self, key: K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool>;
+    ///
+    /// The key is borrowed, and the cache stores a clone of it.
+    fn insert_pinned(&self, key: &K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool>;
 }
 
 /// Synchronous (blocking) concurrent cache interface.
@@ -93,7 +97,7 @@ pub trait ConcurrentCache<K>: Send + Sync {
 pub trait SyncCache<K>: ConcurrentCache<K> {
     /// Builds a value directly into a [`PinnedBuf`] via `produce` and installs
     /// it under `key`, replacing any existing entry.
-    fn try_insert_with<P>(&self, key: K, produce: P) -> io::Result<bool>
+    fn try_insert_with<P>(&self, key: &K, produce: P) -> io::Result<bool>
     where
         P: FnOnce(Allocator<Self::Backend>) -> io::Result<PinnedBuf<Self::Backend>>,
     {
@@ -312,11 +316,11 @@ pub trait AsyncCache<K>: ConcurrentCache<K> {
     /// installs it under `key`, replacing any existing entry.
     fn try_insert_with<P, PFut>(
         &self,
-        key: K,
+        key: &K,
         produce: P,
     ) -> impl Future<Output = io::Result<bool>> + Send
     where
-        K: Send,
+        K: Sync,
         P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
         PFut: Future<Output = io::Result<PinnedBuf<Self::Backend>>> + Send,
     {
@@ -570,11 +574,11 @@ pub mod blocking {
             self.0.clear();
         }
 
-        fn insert(&self, key: K, data: &[u8]) -> io::Result<bool> {
+        fn insert(&self, key: &K, data: &[u8]) -> io::Result<bool> {
             self.0.insert(key, data)
         }
 
-        fn insert_pinned(&self, key: K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
+        fn insert_pinned(&self, key: &K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
             self.0.insert_pinned(key, buf)
         }
     }
@@ -700,11 +704,11 @@ pub mod asynchronous {
             self.0.clear();
         }
 
-        fn insert(&self, key: K, data: &[u8]) -> io::Result<bool> {
+        fn insert(&self, key: &K, data: &[u8]) -> io::Result<bool> {
             self.0.insert(key, data)
         }
 
-        fn insert_pinned(&self, key: K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
+        fn insert_pinned(&self, key: &K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
             self.0.insert_pinned(key, buf)
         }
     }
@@ -815,11 +819,11 @@ macro_rules! delegate_concurrent_cache {
                 (**self).clear();
             }
 
-            fn insert(&self, key: K, data: &[u8]) -> io::Result<bool> {
+            fn insert(&self, key: &K, data: &[u8]) -> io::Result<bool> {
                 (**self).insert(key, data)
             }
 
-            fn insert_pinned(&self, key: K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
+            fn insert_pinned(&self, key: &K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
                 (**self).insert_pinned(key, buf)
             }
         }

@@ -366,7 +366,7 @@ mod tests {
     #[test]
     fn buffer_too_small_and_os_reclamation_fallback() {
         let cache = HashCache::<&str>::new(Policy::NoEviction);
-        assert!(cache.insert("k", b"hello world").unwrap());
+        assert!(cache.insert(&"k", b"hello world").unwrap());
 
         // Short buffer returns BufferTooSmall without panicking or removing.
         let err = cache
@@ -416,7 +416,7 @@ mod tests {
         // after `alloc_buf` already returned a smaller buffer: falls back
         // directly to `produce` -> `use_data` on non-discardable memory
         // without returning `BufferTooSmall` or clobbering the racing entry.
-        assert!(cache.insert("grow", b"tiny").unwrap());
+        assert!(cache.insert(&"grow", b"tiny").unwrap());
         assert!(cache.force_discard("grow"));
         let mut alloc_calls = 0usize;
         let out = cache
@@ -433,7 +433,7 @@ mod tests {
                     assert_eq!(len, 4);
                     // Simulate a racing writer installing a larger entry while
                     // we hold the old reclaimed entry handle.
-                    assert!(cache.insert("grow", b"much-larger-racing-entry").unwrap());
+                    assert!(cache.insert(&"grow", b"much-larger-racing-entry").unwrap());
                     Ok(vec![0u8; len])
                 },
             )
@@ -941,7 +941,7 @@ mod tests {
     fn oversized_entries_still_deliver_data_without_evicting_neighbors() {
         let ps = <crate::DefaultBackend as crate::sys::sealed::Storage>::mapped_len_for(1).unwrap();
         let cache = BTreeCache::<u32>::new(Policy::Lru(Limits::bytes(ps)));
-        assert!(cache.insert(1, &[1u8; 32]).unwrap());
+        assert!(cache.insert(&1, &[1u8; 32]).unwrap());
 
         let oversized = vec![9u8; ps + 1];
         let sum = cache
@@ -1027,13 +1027,13 @@ mod tests {
 
         assert!(
             h.blocking()
-                .try_insert_with("k3".into(), |alloc| alloc.from_slice(b"via-sync"))
+                .try_insert_with(&"k3".into(), |alloc| alloc.from_slice(b"via-sync"))
                 .unwrap()
         );
         assert!(
             block_on(
                 h.asynchronous()
-                    .try_insert_with("k4".into(), |alloc| async move {
+                    .try_insert_with(&"k4".into(), |alloc| async move {
                         alloc.from_slice(b"via-async")
                     })
             )
@@ -1235,6 +1235,81 @@ mod tests {
         });
         assert_eq!(CLONES.load(Ordering::SeqCst), clones_on_miss);
         cache.check_invariants();
+    }
+
+    #[test]
+    fn inserts_borrow_the_key_and_store_a_copy_of_it() {
+        // The inherent methods take any borrowed form of the key.
+        let hash = HashCache::<String>::new(Policy::NoEviction);
+        let owned = String::from("b");
+        assert!(hash.insert("a", b"alpha").unwrap());
+        assert!(hash.insert(&owned, b"beta").unwrap());
+        let pinned = PinnedBuf::from_slice(b"gamma").unwrap();
+        assert!(hash.insert_pinned("c", pinned).unwrap());
+        assert_eq!(hash.slice_len("a"), Some(5));
+        assert_eq!(hash.slice_len("b"), Some(4));
+        assert_eq!(hash.slice_len("c"), Some(5));
+
+        let tree = BTreeCache::<Vec<u8>>::new(Policy::Lru(Limits::entries(4)));
+        assert!(tree.insert(b"a".as_slice(), b"alpha").unwrap());
+        let pinned = PinnedBuf::from_slice(b"beta").unwrap();
+        assert!(tree.insert_pinned(&b"b"[..], pinned).unwrap());
+        assert_eq!(tree.slice_len(b"a".as_slice()), Some(5));
+        assert_eq!(tree.slice_len(b"b".as_slice()), Some(4));
+        tree.check_invariants();
+
+        // The sibling traits take `&K`, in the same code for both flavors.
+        fn fill_sync<C: blocking::Cache<String>>(cache: &C, key: &String) -> io::Result<bool> {
+            Ok(cache.insert(key, b"one")?
+                && cache.insert_pinned(key, cache.alloc_buf(2)?)?
+                && cache.try_insert_with(key, |alloc| alloc.from_slice(b"three"))?)
+        }
+
+        async fn fill_async<C: asynchronous::Cache<String>>(
+            cache: &C,
+            key: &String,
+        ) -> io::Result<bool> {
+            Ok(cache.insert(key, b"one")?
+                && cache.insert_pinned(key, cache.alloc_buf(2)?)?
+                && cache
+                    .try_insert_with(key, |alloc| async move { alloc.from_slice(b"four") })
+                    .await?)
+        }
+
+        assert!(fill_sync(&hash, &owned).unwrap());
+        assert_eq!(hash.slice_len("b"), Some(5));
+        let filled = block_on(assert_send_future(fill_async(&hash.asynchronous(), &owned)));
+        assert!(filled.unwrap());
+        assert_eq!(hash.slice_len("b"), Some(4));
+        assert_eq!(hash.len(), 3);
+        hash.check_invariants();
+
+        // Every insert clones the key once and leaves the caller's key alone.
+        static CLONES: AtomicUsize = AtomicUsize::new(0);
+        #[derive(PartialEq, Eq, Hash)]
+        struct CountedKey(u32);
+        impl Clone for CountedKey {
+            fn clone(&self) -> Self {
+                CLONES.fetch_add(1, Ordering::SeqCst);
+                Self(self.0)
+            }
+        }
+        let counted = HashCache::<CountedKey>::new(Policy::NoEviction);
+        let key = CountedKey(7);
+        assert!(counted.insert(&key, b"x").unwrap());
+        assert_eq!(CLONES.load(Ordering::SeqCst), 1);
+        let pinned = PinnedBuf::from_slice(b"y").unwrap();
+        assert!(counted.insert_pinned(&key, pinned).unwrap());
+        assert_eq!(CLONES.load(Ordering::SeqCst), 2);
+        let sync = counted.blocking();
+        assert!(
+            sync.try_insert_with(&key, |alloc| alloc.from_slice(b"z"))
+                .unwrap()
+        );
+        assert_eq!(CLONES.load(Ordering::SeqCst), 3);
+        assert_eq!(sync.get(&key).as_deref(), Some(b"z".as_slice()));
+        assert_eq!(CLONES.load(Ordering::SeqCst), 3);
+        counted.check_invariants();
     }
 
     #[test]
