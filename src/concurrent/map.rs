@@ -110,15 +110,37 @@ impl<K> MapFamily<K> for BTreeFamily {
     type Map<V> = BTreeMap<K, V>;
 }
 
+/// Lookups in a `HashMap` or `BTreeMap` by `Q`: the key type of the map or a
+/// borrowed form of it. The bounds on `Q` differ between the two maps, so
+/// they live in the implementations.
+trait KeyLookup<Q: ?Sized, B: Backend, Sealer> {
+    fn get(&self, key: &Q) -> Option<&MapEntry<B, Sealer>>;
+    fn remove(&mut self, key: &Q) -> Option<MapEntry<B, Sealer>>;
+}
+
 /// Internal map abstraction shared by `HashMap` and `BTreeMap` concurrent
 /// caches.
-trait KeyMap<K, B: Backend, Sealer>: Send + 'static {
-    fn get(&self, key: &K) -> Option<&MapEntry<B, Sealer>>;
+trait KeyMap<K, B: Backend, Sealer>: KeyLookup<K, B, Sealer> + Send + 'static {
     fn insert(&mut self, key: K, value: MapEntry<B, Sealer>) -> Option<MapEntry<B, Sealer>>;
-    fn remove(&mut self, key: &K) -> Option<MapEntry<B, Sealer>>;
     fn drain_shared(&mut self) -> Vec<Arc<B::Shared>>;
     #[cfg(test)]
     fn visit_discardable(&self, f: &mut dyn FnMut(&Arc<B::Shared>));
+}
+
+impl<K, Q, S, B, Sealer> KeyLookup<Q, B, Sealer> for HashMap<K, MapEntry<B, Sealer>, S>
+where
+    K: Borrow<Q> + Eq + Hash,
+    Q: Eq + Hash + ?Sized,
+    S: BuildHasher,
+    B: Backend,
+{
+    fn get(&self, key: &Q) -> Option<&MapEntry<B, Sealer>> {
+        HashMap::get(self, key)
+    }
+
+    fn remove(&mut self, key: &Q) -> Option<MapEntry<B, Sealer>> {
+        HashMap::remove(self, key)
+    }
 }
 
 impl<K, S, B, Sealer> KeyMap<K, B, Sealer> for HashMap<K, MapEntry<B, Sealer>, S>
@@ -128,16 +150,8 @@ where
     B: Backend + 'static,
     Sealer: Send + Sync + 'static,
 {
-    fn get(&self, key: &K) -> Option<&MapEntry<B, Sealer>> {
-        HashMap::get(self, key)
-    }
-
     fn insert(&mut self, key: K, value: MapEntry<B, Sealer>) -> Option<MapEntry<B, Sealer>> {
         HashMap::insert(self, key, value)
-    }
-
-    fn remove(&mut self, key: &K) -> Option<MapEntry<B, Sealer>> {
-        HashMap::remove(self, key)
     }
 
     fn drain_shared(&mut self) -> Vec<Arc<B::Shared>> {
@@ -159,22 +173,29 @@ where
     }
 }
 
+impl<K, Q, B, Sealer> KeyLookup<Q, B, Sealer> for BTreeMap<K, MapEntry<B, Sealer>>
+where
+    K: Borrow<Q> + Ord,
+    Q: Ord + ?Sized,
+    B: Backend,
+{
+    fn get(&self, key: &Q) -> Option<&MapEntry<B, Sealer>> {
+        BTreeMap::get(self, key)
+    }
+
+    fn remove(&mut self, key: &Q) -> Option<MapEntry<B, Sealer>> {
+        BTreeMap::remove(self, key)
+    }
+}
+
 impl<K, B, Sealer> KeyMap<K, B, Sealer> for BTreeMap<K, MapEntry<B, Sealer>>
 where
     K: Ord + Send + 'static,
     B: Backend + 'static,
     Sealer: Send + Sync + 'static,
 {
-    fn get(&self, key: &K) -> Option<&MapEntry<B, Sealer>> {
-        BTreeMap::get(self, key)
-    }
-
     fn insert(&mut self, key: K, value: MapEntry<B, Sealer>) -> Option<MapEntry<B, Sealer>> {
         BTreeMap::insert(self, key, value)
-    }
-
-    fn remove(&mut self, key: &K) -> Option<MapEntry<B, Sealer>> {
-        BTreeMap::remove(self, key)
     }
 
     fn drain_shared(&mut self) -> Vec<Arc<B::Shared>> {
@@ -545,16 +566,18 @@ where
     }
 }
 
-impl<F, K, B> MapBackend<K, B> for MapCore<F, K, B>
+impl<F, K, Q, B> MapBackend<Q, B> for MapCore<F, K, B>
 where
     F: MapFamily<K> + Send + Sync + 'static,
-    F::Map<MapEntry<B, MapSealer<F, K, B>>>: KeyMap<K, B, MapSealer<F, K, B>>,
+    F::Map<MapEntry<B, MapSealer<F, K, B>>>:
+        KeyMap<K, B, MapSealer<F, K, B>> + KeyLookup<Q, B, MapSealer<F, K, B>>,
     K: Clone + Send + Sync + 'static,
+    Q: ToOwned<Owned = K> + ?Sized,
     B: Backend + 'static,
 {
     type Sealer = MapSealer<F, K, B>;
 
-    fn lookup_or_start(&self, key: &K) -> LookupOutcome<B, Self::Sealer> {
+    fn lookup_or_start(&self, key: &Q) -> LookupOutcome<B, Self::Sealer> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.map.get(key) {
             return match existing {
@@ -567,18 +590,17 @@ where
             };
         }
         let id = guard.alloc_id();
+        let key = key.to_owned();
         let sealer = MapSealer {
             state: Arc::downgrade(&self.state),
             key: key.clone(),
         };
         let (entry, producer_guard) = ActiveEntry::new(id, sealer);
-        let _ = guard
-            .map
-            .insert(key.clone(), MapEntry::Active { id, entry });
+        let _ = guard.map.insert(key, MapEntry::Active { id, entry });
         LookupOutcome::Produce(producer_guard)
     }
 
-    fn lookup_read(&self, key: &K) -> ReadLookup<B, Self::Sealer> {
+    fn lookup_read(&self, key: &Q) -> ReadLookup<B, Self::Sealer> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match guard.map.get(key) {
             None => ReadLookup::Miss,
@@ -591,12 +613,12 @@ where
         }
     }
 
-    fn record_hit(&self, _key: &K, id: u64, handle: Handle) {
+    fn record_hit(&self, _key: &Q, id: u64, handle: Handle) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.evictor.on_hit_if(handle, |&(_, cur)| cur == id);
     }
 
-    fn remove_reclaimed(&self, key: &K, id: u64) {
+    fn remove_reclaimed(&self, key: &Q, id: u64) {
         let removed = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let matches = guard.map.get(key).is_some_and(|e| e.id() == id);
@@ -1389,5 +1411,41 @@ where
         dst: &mut [u8],
     ) -> impl Future<Output = Result<bool, OutOfBounds>> + Send {
         get_range_into_async(&self.core, key, offset, dst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Limits;
+
+    #[test]
+    fn engine_looks_keys_up_by_a_borrowed_form() {
+        // The single-flight engine is asked for `String` keys by `&str`.
+        fn exercise<T: MapBackend<str, DefaultBackend>>(table: &T) {
+            let mut dst = [0u8; 3];
+            let produced: Result<(), RangeError<io::Error>> =
+                run_range_sync(table, "name", 1, &mut dst, |alloc| {
+                    alloc.from_slice(b"abcde")
+                });
+            produced.unwrap();
+            assert_eq!(&dst, b"bcd");
+            assert_eq!(get_sync(table, "name").as_deref(), Some(&b"abcde"[..]));
+            assert_eq!(get_sync(table, "other"), None);
+        }
+
+        let hash = HashCache::<String>::new(Policy::NoEviction);
+        exercise(&hash.core);
+        assert_eq!(hash.slice_len("name"), Some(5));
+        assert!(hash.force_discard("name"));
+        assert_eq!(get_sync(&hash.core, "name"), None);
+        assert!(hash.is_empty());
+        hash.check_invariants();
+
+        // The ordered map needs `Ord` of the borrowed form, not `Hash`.
+        let tree = BTreeCache::<String>::new(Policy::Lru(Limits::entries(2)));
+        exercise(&tree.core);
+        assert_eq!(tree.slice_len("name"), Some(5));
+        tree.check_invariants();
     }
 }

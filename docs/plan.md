@@ -147,9 +147,11 @@ documented in [ideas.md](ideas.md).
   the sibling traits, and the split of `ConcurrentCache` that it needs (D24,
   API-2). Done: "Document borrowed key forms in the sibling traits"
   (I954c61518fc05d60d3f71bc3a6102a81feff500363f264d6b78b075464967dba).
-- [ ] **4.8.** Look entries up by any borrowed form of the key inside the
+- [x] **4.8.** Look entries up by any borrowed form of the key inside the
   concurrent engine (`MapBackend` and the map adapters), with no change to
-  the public API (D24).
+  the public API (D24). Done: "Look up entries by borrowed key forms in the
+  concurrent engine"
+  (If9653697e9e389d5c37bbba7c9005162408bbf464c5339768af580f7c856f71a).
 - [ ] **4.9.** Split `ConcurrentCache`: keep the operations that take no key
   and drop its type parameter, and move `contains_key`, `slice_len`,
   `remove`, `insert`, and `insert_pinned` to `KeyedCache`, the new common

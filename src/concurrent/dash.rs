@@ -441,15 +441,16 @@ struct DashTable<K, S, B: Backend> {
     core: Arc<DashCore<K, S, B>>,
 }
 
-impl<K, S, B> MapBackend<K, B> for DashTable<K, S, B>
+impl<K, Q, S, B> MapBackend<Q, B> for DashTable<K, S, B>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
+    K: Borrow<Q> + Eq + Hash + Clone + Send + Sync + 'static,
+    Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
     S: BuildHasher + Clone + Send + Sync + 'static,
     B: Backend + 'static,
 {
     type Sealer = DashSealer<K, S, B>;
 
-    fn lookup_or_start(&self, key: &K) -> LookupOutcome<B, Self::Sealer> {
+    fn lookup_or_start(&self, key: &Q) -> LookupOutcome<B, Self::Sealer> {
         // Fast path: shared shard read lock, zero key clone!
         if let Some(existing) = self.core.map.get(key) {
             match existing.value() {
@@ -468,7 +469,7 @@ where
         }
 
         // Slow path: exclusive shard write lock to start a new flight.
-        match self.core.map.entry(key.clone()) {
+        match self.core.map.entry(key.to_owned()) {
             DashMapEntry::Occupied(occ) => match occ.get() {
                 DashEntry::Discardable { id, data, handle } => LookupOutcome::Discardable {
                     id: *id,
@@ -482,7 +483,7 @@ where
                 let id = self.core.alloc_id();
                 let sealer = DashSealer {
                     core: Arc::downgrade(&self.core),
-                    key: key.clone(),
+                    key: vac.key().clone(),
                 };
                 let (entry, producer_guard) = ActiveEntry::new(id, sealer);
                 vac.insert(DashEntry::Active { id, entry });
@@ -491,7 +492,7 @@ where
         }
     }
 
-    fn lookup_read(&self, key: &K) -> ReadLookup<B, Self::Sealer> {
+    fn lookup_read(&self, key: &Q) -> ReadLookup<B, Self::Sealer> {
         match self.core.map.get(key) {
             None => ReadLookup::Miss,
             Some(entry) => match entry.value() {
@@ -506,14 +507,14 @@ where
         }
     }
 
-    fn record_hit(&self, _key: &K, id: u64, handle: Handle) {
+    fn record_hit(&self, _key: &Q, id: u64, handle: Handle) {
         if let Some(ref ev_mutex) = self.core.evictor {
             let mut ev = ev_mutex.lock().unwrap_or_else(|e| e.into_inner());
             ev.on_hit_if(handle, |&(_, cur)| cur == id);
         }
     }
 
-    fn remove_reclaimed(&self, key: &K, id: u64) {
+    fn remove_reclaimed(&self, key: &Q, id: u64) {
         let removed = {
             // Level 1 before Level 2.
             let mut ev_guard = self
@@ -1060,6 +1061,32 @@ mod tests {
             crate::concurrent::tests::block_on(cache.asynchronous().get(&"k".into())),
             None
         );
+        assert!(cache.is_empty());
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn dash_engine_looks_keys_up_by_a_borrowed_form() {
+        // The single-flight engine is asked for `String` keys by `&str`. A
+        // miss makes one owned key for the shard and clones it for the
+        // sealer.
+        let cache = DashCache::<String>::new(Policy::Sieve(Limits::entries(4)));
+        let mut dst = [0u8; 3];
+        let produced: Result<(), RangeError<io::Error>> =
+            run_range_sync(&cache.table, "name", 1, &mut dst, |alloc| {
+                alloc.from_slice(b"abcde")
+            });
+        produced.unwrap();
+        assert_eq!(&dst, b"bcd");
+        assert_eq!(
+            get_sync(&cache.table, "name").as_deref(),
+            Some(&b"abcde"[..])
+        );
+        assert_eq!(get_sync(&cache.table, "other"), None);
+        assert_eq!(cache.slice_len("name"), Some(5));
+
+        assert!(cache.force_discard("name"));
+        assert_eq!(get_sync(&cache.table, "name"), None);
         assert!(cache.is_empty());
         cache.check_invariants();
     }

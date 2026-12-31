@@ -972,27 +972,31 @@ pub(crate) enum ReadLookup<B: Backend, S> {
 
 /// Internal map-backend operations shared by `HashCache`, `BTreeCache`, and
 /// `DashCache` so all three reuse the exact same single-flight engine.
-pub(crate) trait MapBackend<K, B: Backend>: Sync {
+///
+/// `Q` is the form in which callers pass the key: the key type of the map or
+/// a borrowed form of it that can make a key (`Q: ToOwned`).
+pub(crate) trait MapBackend<Q: ?Sized, B: Backend>: Sync {
     type Sealer: SealTarget<B> + 'static;
 
-    fn lookup_or_start(&self, key: &K) -> LookupOutcome<B, Self::Sealer>;
-    fn lookup_read(&self, key: &K) -> ReadLookup<B, Self::Sealer>;
-    fn record_hit(&self, key: &K, id: u64, handle: Handle);
-    fn remove_reclaimed(&self, key: &K, id: u64);
+    fn lookup_or_start(&self, key: &Q) -> LookupOutcome<B, Self::Sealer>;
+    fn lookup_read(&self, key: &Q) -> ReadLookup<B, Self::Sealer>;
+    fn record_hit(&self, key: &Q, id: u64, handle: Handle);
+    fn remove_reclaimed(&self, key: &Q, id: u64);
 }
 
 /// Synchronous three-callback single-flight driver.
 ///
 /// The key is borrowed, so a hit neither needs nor clones an owned key.
-pub(crate) fn run_sync<T, K, B, P, U, A, Buf, R, E>(
+pub(crate) fn run_sync<T, Q, B, P, U, A, Buf, R, E>(
     table: &T,
-    key: &K,
+    key: &Q,
     produce: P,
     use_data: U,
     alloc_buf: A,
 ) -> Result<R, AccessError<E>>
 where
-    T: MapBackend<K, B> + ?Sized,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: ?Sized,
     B: Backend + 'static,
     P: FnOnce(Allocator<B>) -> Result<PinnedBuf<B>, E>,
     U: FnOnce(CachedSlice<Buf, B>) -> Result<R, E>,
@@ -1074,16 +1078,16 @@ where
 }
 
 /// Asynchronous three-callback single-flight driver.
-pub(crate) async fn run_async<T, K, B, P, PFut, U, UFut, A, AFut, Buf, R, E>(
+pub(crate) async fn run_async<T, Q, B, P, PFut, U, UFut, A, AFut, Buf, R, E>(
     table: &T,
-    key: &K,
+    key: &Q,
     produce: P,
     use_data: U,
     alloc_buf: A,
 ) -> Result<R, AccessError<E>>
 where
-    T: MapBackend<K, B> + ?Sized,
-    K: Sync,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: Sync + ?Sized,
     B: Backend + 'static,
     P: FnOnce(Allocator<B>) -> PFut + Send,
     PFut: Future<Output = Result<PinnedBuf<B>, E>> + Send,
@@ -1178,15 +1182,16 @@ where
 /// from the pinned mapping, which is sealed when its last lease drops.
 ///
 /// The key is borrowed, so a hit neither needs nor clones an owned key.
-pub(crate) fn run_range_sync<T, K, B, P, E>(
+pub(crate) fn run_range_sync<T, Q, B, P, E>(
     table: &T,
-    key: &K,
+    key: &Q,
     offset: usize,
     dst: &mut [u8],
     produce: P,
 ) -> Result<(), RangeError<E>>
 where
-    T: MapBackend<K, B> + ?Sized,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: ?Sized,
     B: Backend + 'static,
     P: FnOnce(Allocator<B>) -> Result<PinnedBuf<B>, E>,
 {
@@ -1215,16 +1220,16 @@ where
 }
 
 /// Asynchronous sibling of [`run_range_sync`].
-pub(crate) async fn run_range_async<T, K, B, P, PFut, E>(
+pub(crate) async fn run_range_async<T, Q, B, P, PFut, E>(
     table: &T,
-    key: &K,
+    key: &Q,
     offset: usize,
     dst: &mut [u8],
     produce: P,
 ) -> Result<(), RangeError<E>>
 where
-    T: MapBackend<K, B> + ?Sized,
-    K: Sync,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: Sync + ?Sized,
     B: Backend + 'static,
     P: FnOnce(Allocator<B>) -> PFut + Send,
     PFut: Future<Output = Result<PinnedBuf<B>, E>> + Send,
@@ -1273,9 +1278,9 @@ fn copy_pinned_range(src: &[u8], offset: usize, dst: &mut [u8]) -> Result<bool, 
     Ok(true)
 }
 
-fn read_discardable_range<T, K, B>(
+fn read_discardable_range<T, Q, B>(
     table: &T,
-    key: &K,
+    key: &Q,
     id: u64,
     handle: Option<Handle>,
     data: &B::Shared,
@@ -1283,7 +1288,8 @@ fn read_discardable_range<T, K, B>(
     dst: &mut [u8],
 ) -> Result<bool, OutOfBounds>
 where
-    T: MapBackend<K, B> + ?Sized,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: ?Sized,
     B: Backend,
 {
     let intact = data.read_range_shared(offset, dst)?;
@@ -1298,16 +1304,17 @@ where
     }
 }
 
-fn read_discardable_bounds<T, K, B, Rg>(
+fn read_discardable_bounds<T, Q, B, Rg>(
     table: &T,
-    key: &K,
+    key: &Q,
     id: u64,
     handle: Option<Handle>,
     data: &B::Shared,
     range: Rg,
 ) -> Result<Option<Vec<u8>>, OutOfBounds>
 where
-    T: MapBackend<K, B> + ?Sized,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: ?Sized,
     B: Backend,
     Rg: RangeBounds<usize>,
 {
@@ -1325,15 +1332,16 @@ where
     }
 }
 
-fn read_discardable_all<T, K, B>(
+fn read_discardable_all<T, Q, B>(
     table: &T,
-    key: &K,
+    key: &Q,
     id: u64,
     handle: Option<Handle>,
     data: &B::Shared,
 ) -> Option<Vec<u8>>
 where
-    T: MapBackend<K, B> + ?Sized,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: ?Sized,
     B: Backend,
 {
     if let Some(bytes) = data.read_all_shared() {
@@ -1347,16 +1355,17 @@ where
     }
 }
 
-fn read_discardable_into<T, K, B>(
+fn read_discardable_into<T, Q, B>(
     table: &T,
-    key: &K,
+    key: &Q,
     id: u64,
     handle: Option<Handle>,
     data: &B::Shared,
     dst: &mut Vec<u8>,
 ) -> bool
 where
-    T: MapBackend<K, B> + ?Sized,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: ?Sized,
     B: Backend,
 {
     dst.resize(data.len(), 0);
@@ -1375,14 +1384,15 @@ where
     }
 }
 
-pub(crate) fn get_range_into_sync<T, K, B>(
+pub(crate) fn get_range_into_sync<T, Q, B>(
     table: &T,
-    key: &K,
+    key: &Q,
     offset: usize,
     dst: &mut [u8],
 ) -> Result<bool, OutOfBounds>
 where
-    T: MapBackend<K, B> + ?Sized,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: ?Sized,
     B: Backend + 'static,
 {
     match table.lookup_read(key) {
@@ -1400,15 +1410,15 @@ where
     }
 }
 
-pub(crate) async fn get_range_into_async<T, K, B>(
+pub(crate) async fn get_range_into_async<T, Q, B>(
     table: &T,
-    key: &K,
+    key: &Q,
     offset: usize,
     dst: &mut [u8],
 ) -> Result<bool, OutOfBounds>
 where
-    T: MapBackend<K, B> + ?Sized,
-    K: Sync,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: Sync + ?Sized,
     B: Backend + 'static,
 {
     match table.lookup_read(key) {
@@ -1426,13 +1436,14 @@ where
     }
 }
 
-pub(crate) fn get_range_sync<T, K, B, Rg>(
+pub(crate) fn get_range_sync<T, Q, B, Rg>(
     table: &T,
-    key: &K,
+    key: &Q,
     range: Rg,
 ) -> Result<Option<Vec<u8>>, OutOfBounds>
 where
-    T: MapBackend<K, B> + ?Sized,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: ?Sized,
     B: Backend + 'static,
     Rg: RangeBounds<usize>,
 {
@@ -1455,14 +1466,14 @@ where
     }
 }
 
-pub(crate) async fn get_range_async<T, K, B, Rg>(
+pub(crate) async fn get_range_async<T, Q, B, Rg>(
     table: &T,
-    key: &K,
+    key: &Q,
     range: Rg,
 ) -> Result<Option<Vec<u8>>, OutOfBounds>
 where
-    T: MapBackend<K, B> + ?Sized,
-    K: Sync,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: Sync + ?Sized,
     B: Backend + 'static,
     Rg: RangeBounds<usize> + Send,
 {
@@ -1485,9 +1496,10 @@ where
     }
 }
 
-pub(crate) fn get_sync<T, K, B>(table: &T, key: &K) -> Option<Vec<u8>>
+pub(crate) fn get_sync<T, Q, B>(table: &T, key: &Q) -> Option<Vec<u8>>
 where
-    T: MapBackend<K, B> + ?Sized,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: ?Sized,
     B: Backend + 'static,
 {
     match table.lookup_read(key) {
@@ -1504,10 +1516,10 @@ where
     }
 }
 
-pub(crate) async fn get_async<T, K, B>(table: &T, key: &K) -> Option<Vec<u8>>
+pub(crate) async fn get_async<T, Q, B>(table: &T, key: &Q) -> Option<Vec<u8>>
 where
-    T: MapBackend<K, B> + ?Sized,
-    K: Sync,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: Sync + ?Sized,
     B: Backend + 'static,
 {
     match table.lookup_read(key) {
@@ -1524,9 +1536,10 @@ where
     }
 }
 
-pub(crate) fn get_into_sync<T, K, B>(table: &T, key: &K, dst: &mut Vec<u8>) -> bool
+pub(crate) fn get_into_sync<T, Q, B>(table: &T, key: &Q, dst: &mut Vec<u8>) -> bool
 where
-    T: MapBackend<K, B> + ?Sized,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: ?Sized,
     B: Backend + 'static,
 {
     dst.clear();
@@ -1548,10 +1561,10 @@ where
     }
 }
 
-pub(crate) async fn get_into_async<T, K, B>(table: &T, key: &K, dst: &mut Vec<u8>) -> bool
+pub(crate) async fn get_into_async<T, Q, B>(table: &T, key: &Q, dst: &mut Vec<u8>) -> bool
 where
-    T: MapBackend<K, B> + ?Sized,
-    K: Sync,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: Sync + ?Sized,
     B: Backend + 'static,
 {
     dst.clear();
