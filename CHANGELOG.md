@@ -22,6 +22,9 @@
   for a `String` key. A cache keyed by `&'static str` takes `&"name"`. The
   cache stores `key.to_owned()` with a new entry and keeps the key it already
   holds when it replaces one.
+* **Breaking:** `insert`, `insert_with`, and `try_insert_with` of
+  `typed::HashCache` and `typed::BTreeCache` take the key as `&Q` in the same
+  way, for sized values and for slice DSTs.
 
 ## 0.1.2
 

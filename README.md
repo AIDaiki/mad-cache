@@ -155,7 +155,7 @@ struct Frame {
 
 let mut cache = HashCache::<u64, Frame>::new(Policy::NoEviction);
 cache
-    .insert_with(1, 640 * 480, |frame| {
+    .insert_with(&1, 640 * 480, |frame| {
         frame.width = 640;
         frame.pixels.fill(0xff112233);
     })
@@ -173,8 +173,9 @@ let whole: Option<Box<Frame>> = cache.get(&1);
 `[T]`, counts and ranges refer to tail elements, not bytes. `get` returns
 an owned `Box` including the header, while `get_into` reuses a matching
 caller-owned destination. For a fixed-size `T`, omit `SplitAt` and the count:
-`cache.insert_with(key, |value| ...)` initializes one `T`, and `get` returns
+`cache.insert_with(&key, |value| ...)` initializes one `T`, and `get` returns
 `Option<T>`. `try_insert_with` supports fallible initialization in both cases.
+Keys are borrowed as in the byte caches.
 
 Values must accept every bit pattern and have no padding or drop glue. Sized
 values and tail elements must be nonzero-sized and aligned to at most 4 KiB.

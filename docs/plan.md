@@ -136,8 +136,10 @@ documented in [ideas.md](ideas.md).
   again when an entry is replaced (D23). Done: "Borrow the key in the insert
   methods of HashCache and BTreeCache"
   (Ic7b5f08c334e374a323c0198b53931fe046a4f30d6cc7a767bb89da1922a7314).
-- [ ] **4.5.** Borrow the key (`&Q`) in `insert`, `insert_with`, and
-  `try_insert_with` of the `typed` caches (D23).
+- [x] **4.5.** Borrow the key (`&Q`) in `insert`, `insert_with`, and
+  `try_insert_with` of the `typed` caches (D23). Done: "Borrow the key in the
+  insert methods of typed caches"
+  (Ic036b4392a7822f3b93aa114b248711acafeaeb6a6564cc58067f1c88f1cf233).
 - [ ] **4.6.** Release the breaking changes as `0.2.0`: crate version,
   `CHANGELOG.md`, and `README.md`.
 

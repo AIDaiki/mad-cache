@@ -35,7 +35,7 @@
 //! }
 //!
 //! let mut cache = HashCache::<String, Samples>::new(Policy::NoEviction);
-//! cache.insert_with("left".into(), 1024, |samples| {
+//! cache.insert_with("left", 1024, |samples| {
 //!     samples.rate = 48000;
 //!     samples.values[42] = 0.5;
 //! })?;
@@ -45,15 +45,18 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! Every method borrows the key, as in the byte caches: `"left"` above is a
+//! `&str` for a `String` key.
+//!
 //! Fixed-size values omit the element count. Slices have no header:
 //!
 //! ```
 //! use mad_cache::{Policy, typed::BTreeCache};
 //! let mut fixed = BTreeCache::<u32, u64>::new(Policy::NoEviction);
-//! fixed.insert_with(1, |v| *v = 42)?;
+//! fixed.insert_with(&1, |v| *v = 42)?;
 //! assert_eq!(fixed.get(&1), Some(42));
 //! let mut slices = BTreeCache::<u32, [u16]>::new(Policy::NoEviction);
-//! slices.insert(1, &[10, 20, 30])?;
+//! slices.insert(&1, &[10, 20, 30])?;
 //! assert_eq!(slices.get_range(&1, 1..), Ok(Some(vec![20, 30])));
 //! # Ok::<(), std::io::Error>(())
 //! ```
@@ -280,16 +283,21 @@ macro_rules! cache_api {
             }
 
             /// Copies the whole value, including any header. Removes the old
-            /// value first. Policy rejection returns `Ok(false)`.
-            pub fn insert(&mut self, key: K, value: &V) -> io::Result<bool>
+            /// value first. Policy rejection returns `Ok(false)`. The key is
+            /// borrowed, and stored as in the byte caches.
+            pub fn insert<Q: ?Sized + $($bound)+ + ToOwned<Owned = K>>(
+                &mut self,
+                key: &Q,
+                value: &V,
+            ) -> io::Result<bool>
             where
-                K: Clone,
+                K: Borrow<Q> + Clone,
             {
                 if align_of_val(value) > MIN_PAGE_SIZE {
-                    self.inner.remove(&key);
+                    self.inner.remove(key);
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
-                self.inner.insert(&key, value.as_bytes())
+                self.inner.insert(key, value.as_bytes())
             }
 
             /// Reads the whole value into a destination of exactly the same
@@ -311,9 +319,13 @@ macro_rules! cache_api {
         {
             /// Initializes a zeroed value directly in the cache mapping.
             /// Policy rejection returns `Ok(false)` without calling `init`.
-            pub fn insert_with(&mut self, key: K, init: impl FnOnce(&mut V)) -> io::Result<bool>
+            pub fn insert_with<Q: ?Sized + $($bound)+ + ToOwned<Owned = K>>(
+                &mut self,
+                key: &Q,
+                init: impl FnOnce(&mut V),
+            ) -> io::Result<bool>
             where
-                K: Clone,
+                K: Borrow<Q> + Clone,
             {
                 self.try_insert_with(key, |value| {
                     init(value);
@@ -323,15 +335,15 @@ macro_rules! cache_api {
 
             /// Fallible in-place insertion. An error releases the mapping;
             /// replacement and any preceding evictions are not rolled back.
-            pub fn try_insert_with(
+            pub fn try_insert_with<Q: ?Sized + $($bound)+ + ToOwned<Owned = K>>(
                 &mut self,
-                key: K,
+                key: &Q,
                 init: impl FnOnce(&mut V) -> io::Result<()>,
             ) -> io::Result<bool>
             where
-                K: Clone,
+                K: Borrow<Q> + Clone,
             {
-                self.inner.try_insert_with(&key, size_of::<V>(), |dst| initialize(dst, init))
+                self.inner.try_insert_with(key, size_of::<V>(), |dst| initialize(dst, init))
             }
 
             /// Returns a verified value without heap allocation.
@@ -360,14 +372,14 @@ macro_rules! cache_api {
 
             /// Initializes a zeroed header and `count` tail elements in place.
             /// For `[T]`, the header is empty. A zero count is valid.
-            pub fn insert_with(
+            pub fn insert_with<Q: ?Sized + $($bound)+ + ToOwned<Owned = K>>(
                 &mut self,
-                key: K,
+                key: &Q,
                 count: usize,
                 init: impl FnOnce(&mut V),
             ) -> io::Result<bool>
             where
-                K: Clone,
+                K: Borrow<Q> + Clone,
             {
                 self.try_insert_with(key, count, |value| {
                     init(value);
@@ -377,20 +389,20 @@ macro_rules! cache_api {
 
             /// Like `insert_with`, but forwards initializer errors. Invalid
             /// sizes remove the old key without calling the initializer.
-            pub fn try_insert_with(
+            pub fn try_insert_with<Q: ?Sized + $($bound)+ + ToOwned<Owned = K>>(
                 &mut self,
-                key: K,
+                key: &Q,
                 count: usize,
                 init: impl FnOnce(&mut V) -> io::Result<()>,
             ) -> io::Result<bool>
             where
-                K: Clone,
+                K: Borrow<Q> + Clone,
             {
                 let Some(len) = V::size_for_metadata(count) else {
-                    self.inner.remove(&key);
+                    self.inner.remove(key);
                     return Err(io::ErrorKind::InvalidInput.into());
                 };
-                self.inner.try_insert_with(&key, len, |dst| initialize(dst, init))
+                self.inner.try_insert_with(key, len, |dst| initialize(dst, init))
             }
 
             /// Returns the verified header and tail in one aligned allocation.
@@ -494,7 +506,7 @@ mod tests {
         let policy = Policy::Lru(Limits::entries(1));
         let mut cache = HashCache::<String, Page>::with_capacity(policy, 2);
         assert_eq!(cache.policy(), policy);
-        let stored = cache.insert_with("a".into(), |page| {
+        let stored = cache.insert_with("a", |page| {
             assert_eq!(std::ptr::from_ref(page).addr() % MIN_PAGE_SIZE, 0);
             assert!(page.0.iter().all(|&byte| byte == 0));
             page.0[4095] = 42;
@@ -503,7 +515,7 @@ mod tests {
         let mut out = Page::new_zeroed();
         assert!(cache.get_into("a", &mut out));
         assert_eq!(out.0[4095], 42);
-        assert!(cache.insert("b".into(), &out).unwrap());
+        assert!(cache.insert("b", &out).unwrap());
         assert!(!cache.contains_key("a"));
         assert_eq!(cache.get("b").unwrap().0[4095], 42);
         assert_eq!(cache.logical_bytes(), 4096);
@@ -514,14 +526,14 @@ mod tests {
     #[test]
     fn slices_are_counted_in_elements_including_empty_slices() {
         let mut cache = BTreeCache::<u32, [Page]>::new(Policy::NoEviction);
-        let stored = cache.insert_with(1, 0, |pages| assert!(pages.is_empty()));
+        let stored = cache.insert_with(&1, 0, |pages| assert!(pages.is_empty()));
         assert!(stored.unwrap());
         assert_eq!(cache.slice_len(&1), Some(0));
         assert_eq!(cache.mapped_bytes(), 0);
         assert!(cache.get(&1).unwrap().is_empty());
         assert_eq!(cache.get_range_into(&1, 0, &mut []), Ok(true));
         assert!(cache.get_range_into(&1, 1, &mut []).is_err());
-        assert!(cache.insert_with(1, 1, |pages| pages[0].0[1] = 9).unwrap());
+        assert!(cache.insert_with(&1, 1, |pages| pages[0].0[1] = 9).unwrap());
         assert_eq!(cache.get_element(&1, 0).unwrap().unwrap().0[1], 9);
         assert_eq!(cache.len(), 1);
         cache.clear();
@@ -535,7 +547,7 @@ mod tests {
             Policy::NoEviction,
             BuildHasherDefault::default(),
         );
-        let stored = cache.try_insert_with("first".into(), 3, |p| {
+        let stored = cache.try_insert_with("first", 3, |p| {
             assert_eq!(p.sequence, 0);
             assert_eq!(p.words, [0; 3]);
             p.sequence = 17;
@@ -560,14 +572,14 @@ mod tests {
         let mut boxed = cache.get("first").unwrap();
         assert_eq!(boxed.sequence, 17);
         assert_eq!(boxed.words, [40, 50, 60]);
-        assert!(cache.insert("copy".into(), &boxed).unwrap());
+        assert!(cache.insert("copy", &boxed).unwrap());
         boxed.sequence = 0;
         assert!(cache.get_into("copy", &mut boxed));
         assert_eq!(boxed.sequence, 17);
         let mut wrong = Packet::new_box_zeroed_with_elems(1).unwrap();
         assert!(!cache.get_into("copy", &mut wrong));
         assert_eq!(wrong.sequence, 0);
-        let stored = cache.insert_with("copy".into(), 0, |p| p.sequence = 33);
+        let stored = cache.insert_with("copy", 0, |p| p.sequence = 33);
         assert!(stored.unwrap());
         assert_eq!(cache.slice_len("copy"), Some(0));
         let empty = cache.get("copy").unwrap();
@@ -579,14 +591,14 @@ mod tests {
     fn dst_failures_never_install_partial_or_stale_values() {
         let ps = Madvise::mapped_len_for(1).unwrap();
         let mut cache = BTreeCache::<u32, Packet>::new(Policy::Sieve(Limits::bytes(ps)));
-        assert!(cache.insert_with(1, 0, |p| p.sequence = 8).unwrap());
-        let rejected = cache.insert_with(2, ps / 4, |_| panic!("header exceeds budget"));
+        assert!(cache.insert_with(&1, 0, |p| p.sequence = 8).unwrap());
+        let rejected = cache.insert_with(&2, ps / 4, |_| panic!("header exceeds budget"));
         assert!(!rejected.unwrap());
         assert!(cache.contains_key(&1));
-        let overflow = cache.insert_with(1, usize::MAX, |_| panic!("overflow"));
+        let overflow = cache.insert_with(&1, usize::MAX, |_| panic!("overflow"));
         assert_eq!(overflow.unwrap_err().kind(), io::ErrorKind::InvalidInput);
         assert!(cache.is_empty());
-        let error = cache.try_insert_with(1, 1, |p| {
+        let error = cache.try_insert_with(&1, 1, |p| {
             p.words[0] = 123;
             Err(io::ErrorKind::UnexpectedEof.into())
         });
@@ -600,7 +612,7 @@ mod tests {
         let ps = Madvise::mapped_len_for(1).unwrap();
         let mut cache = BTreeCache::<u32, Packet, Madvise>::new(Policy::NoEviction);
         let count = ps / size_of::<u32>();
-        let stored = cache.insert_with(7, count, |p| {
+        let stored = cache.insert_with(&7, count, |p| {
             p.sequence = 9;
             p.words.fill(2);
             p.words[count - 1] = 8;
@@ -625,10 +637,10 @@ mod tests {
         }
 
         let mut cache = HashCache::<u8, LargeHeader>::new(Policy::NoEviction);
-        let result = cache.insert_with(0, 1, |_| panic!("unsupported alignment"));
+        let result = cache.insert_with(&0, 1, |_| panic!("unsupported alignment"));
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
         let value = LargeHeader::new_box_zeroed_with_elems(0).unwrap();
-        let err = cache.insert(1, &value).unwrap_err();
+        let err = cache.insert(&1, &value).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(cache.is_empty());
     }
@@ -636,9 +648,67 @@ mod tests {
     #[test]
     fn whole_value_miss_after_reclamation() {
         let mut cache = HashCache::<u32, [u64]>::new(Policy::NoEviction);
-        assert!(cache.insert(1, &[1, 2, 3]).unwrap());
+        assert!(cache.insert(&1, &[1, 2, 3]).unwrap());
         assert!(cache.inner.force_discard(&1));
         assert!(cache.get(&1).is_none());
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn inserts_borrow_the_key_like_the_byte_caches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Any borrowed form of the key will do, for sized values...
+        let mut fixed = HashCache::<String, u64>::new(Policy::NoEviction);
+        let owned = String::from("b");
+        assert!(fixed.insert("a", &1).unwrap());
+        assert!(fixed.insert(&owned, &2).unwrap());
+        assert!(fixed.insert_with("c", |value| *value = 3).unwrap());
+        let stored = fixed.try_insert_with(owned.as_str(), |value| {
+            *value = 4;
+            Ok(())
+        });
+        assert!(stored.unwrap());
+        assert_eq!(fixed.len(), 3);
+        assert_eq!(fixed.get("a"), Some(1));
+        assert_eq!(fixed.get("b"), Some(4));
+        assert_eq!(fixed.get("c"), Some(3));
+
+        // ...and for slices and slice DSTs.
+        let policy = Policy::Lru(Limits::entries(4));
+        let mut tails = BTreeCache::<Vec<u8>, [u16]>::new(policy);
+        assert!(tails.insert(b"a".as_slice(), &[1, 2]).unwrap());
+        assert!(
+            tails
+                .insert_with(&b"b"[..], 2, |tail| tail.fill(7))
+                .unwrap()
+        );
+        let stored = tails.try_insert_with(&vec![b'c'], 1, |tail| {
+            tail[0] = 9;
+            Ok(())
+        });
+        assert!(stored.unwrap());
+        assert_eq!(tails.get_range(b"a".as_slice(), ..), Ok(Some(vec![1, 2])));
+        assert_eq!(tails.get_range(b"b".as_slice(), ..), Ok(Some(vec![7, 7])));
+        assert_eq!(tails.get_element(b"c".as_slice(), 0), Ok(Some(9)));
+
+        // The byte cache underneath keeps the stored key on replacement.
+        static CLONES: AtomicUsize = AtomicUsize::new(0);
+        #[derive(PartialEq, Eq, Hash)]
+        struct CountedKey(u32);
+        impl Clone for CountedKey {
+            fn clone(&self) -> Self {
+                CLONES.fetch_add(1, Ordering::SeqCst);
+                Self(self.0)
+            }
+        }
+        let mut counted = HashCache::<CountedKey, u8>::new(Policy::NoEviction);
+        let key = CountedKey(1);
+        assert!(counted.insert(&key, &1).unwrap());
+        assert_eq!(CLONES.swap(0, Ordering::SeqCst), 1);
+        assert!(counted.insert(&key, &2).unwrap());
+        assert!(counted.insert_with(&key, |value| *value = 3).unwrap());
+        assert_eq!(CLONES.load(Ordering::SeqCst), 0);
+        assert_eq!(counted.get(&key), Some(3));
     }
 }
