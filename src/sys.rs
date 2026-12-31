@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Igor Pavlychev
+// Copyright (C) 2026 The Android Open Source Project
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,6 +21,8 @@
 
 use std::fmt;
 use std::io;
+#[cfg(any(target_os = "macos", windows))]
+use std::sync::Mutex;
 
 /// Minimum page size, and thus guaranteed alignment of non-empty mappings.
 pub(crate) const MIN_PAGE_SIZE: usize = 4096;
@@ -77,9 +79,74 @@ pub(crate) mod sealed {
 
     use super::OutOfBounds;
 
+    /// Non-discardable OS mapping owned during production and pinned reads
+    /// before being sealed into [`Self::Shared`].
+    pub trait PinnedStorage: Sized + Send + Sync + fmt::Debug {
+        /// Shared discardable storage produced when sealing completes.
+        type Shared: SharedStorage;
+
+        /// Allocates a zero-initialized non-discardable OS mapping of `len`
+        /// bytes.
+        fn new(len: usize) -> io::Result<Self>;
+
+        /// Allocates a non-discardable OS mapping initialized from `data`.
+        fn from_slice(data: &[u8]) -> io::Result<Self>;
+
+        /// Returns the logical byte length of the slice.
+        fn len(&self) -> usize;
+
+        /// Returns the OS-mapped byte size of the region.
+        fn mapped_len(&self) -> usize;
+
+        /// Borrows the non-discardable mapping as an immutable slice.
+        fn as_slice(&self) -> &[u8];
+
+        /// Borrows the non-discardable mapping as a mutable slice.
+        fn as_mut_slice(&mut self) -> &mut [u8];
+
+        /// Consumes this non-discardable mapping and transitions it into
+        /// OS-reclaimable shared storage.
+        fn into_shared(self) -> io::Result<Self::Shared>;
+    }
+
+    /// Discardable storage supporting concurrent `&self` reads.
+    pub trait SharedStorage: Sized + Send + Sync + fmt::Debug {
+        /// Returns the logical byte length of the cached slice.
+        fn len(&self) -> usize;
+
+        /// Returns the OS-mapped byte size of the discardable region.
+        fn mapped_len(&self) -> usize;
+
+        /// Copies `self[offset..offset + dst.len()]` into `dst` and verifies
+        /// that the backing memory covering that range was not reclaimed.
+        fn read_range_shared(&self, offset: usize, dst: &mut [u8]) -> Result<bool, OutOfBounds>;
+
+        /// Copies the entire slice into a newly allocated `Vec<u8>`, returning
+        /// `None` if backing memory was reclaimed.
+        fn read_all_shared(&self) -> Option<Vec<u8>> {
+            let mut out = vec![0u8; self.len()];
+            if self.read_range_shared(0, &mut out).ok()? {
+                Some(out)
+            } else {
+                None
+            }
+        }
+
+        /// Forces the OS to immediately discard all backing pages of this
+        /// entry for testing.
+        #[cfg(test)]
+        fn force_discard_shared(&self);
+    }
+
     /// Internal safe storage operations implemented by each discardable-memory
     /// backend.
     pub trait Storage: Sized + Send + Sync + fmt::Debug {
+        /// Non-discardable staging mapping for two-phase initialization.
+        type Pinned: PinnedStorage<Shared = Self::Shared>;
+
+        /// Shared discardable storage supporting concurrent `&self` reads.
+        type Shared: SharedStorage;
+
         /// Returns the OS-mapped byte length required for `len` logical bytes
         /// without performing any allocation.
         fn mapped_len_for(len: usize) -> io::Result<usize>;
@@ -92,6 +159,10 @@ pub(crate) mod sealed {
         /// allowing reclamation. No borrow of the mapping can escape `init`.
         fn new_with(len: usize, init: impl FnOnce(&mut [u8]) -> io::Result<()>)
         -> io::Result<Self>;
+
+        /// Converts an owned discardable buffer into its shared concurrent
+        /// form.
+        fn into_shared(self) -> Self::Shared;
 
         /// Returns the logical byte length of the cached slice.
         fn len(&self) -> usize;
@@ -154,10 +225,57 @@ pub struct Madvise(madvise::Discardable);
     target_os = "macos",
     windows
 ))]
+#[derive(Debug)]
+pub struct MadvisePinned(madvise::Pinned);
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+))]
+impl sealed::PinnedStorage for MadvisePinned {
+    type Shared = Madvise;
+
+    fn new(len: usize) -> io::Result<Self> {
+        madvise::Pinned::new(len).map(Self)
+    }
+
+    fn from_slice(data: &[u8]) -> io::Result<Self> {
+        madvise::Pinned::from_slice(data).map(Self)
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn mapped_len(&self) -> usize {
+        self.0.mapped_len()
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+
+    fn into_shared(self) -> io::Result<Madvise> {
+        self.0.into_discardable().map(Madvise)
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+))]
 impl Madvise {
     /// Forces the OS to immediately discard a single backing page for testing.
     #[cfg(test)]
-    pub(crate) fn force_discard_page(&mut self, page_index: usize) {
+    pub(crate) fn force_discard_page(&self, page_index: usize) {
         self.0.force_discard_page(page_index);
     }
 
@@ -174,7 +292,36 @@ impl Madvise {
     target_os = "macos",
     windows
 ))]
+impl sealed::SharedStorage for Madvise {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn mapped_len(&self) -> usize {
+        self.0.mapped_len()
+    }
+
+    fn read_range_shared(&self, offset: usize, dst: &mut [u8]) -> Result<bool, OutOfBounds> {
+        check_range(offset, dst.len(), self.0.len())?;
+        Ok(self.0.read_range_checked(offset, dst))
+    }
+
+    #[cfg(test)]
+    fn force_discard_shared(&self) {
+        self.0.force_discard();
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+))]
 impl sealed::Storage for Madvise {
+    type Pinned = MadvisePinned;
+    type Shared = Self;
+
     fn mapped_len_for(len: usize) -> io::Result<usize> {
         madvise::Discardable::mapped_len_for(len)
     }
@@ -185,6 +332,10 @@ impl sealed::Storage for Madvise {
 
     fn new_with(len: usize, init: impl FnOnce(&mut [u8]) -> io::Result<()>) -> io::Result<Self> {
         madvise::Discardable::new_with(len, init).map(Self)
+    }
+
+    fn into_shared(self) -> Self::Shared {
+        self
     }
 
     fn len(&self) -> usize {
@@ -240,7 +391,91 @@ impl Mach {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Debug)]
+pub struct MachPinned(mach::Pinned);
+
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+pub struct SharedMach {
+    inner: Mutex<Mach>,
+    len: usize,
+    mapped_len: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl SharedMach {
+    fn new(mach: Mach) -> Self {
+        let len = mach.0.len();
+        let mapped_len = mach.0.mapped_len();
+        Self {
+            inner: Mutex::new(mach),
+            len,
+            mapped_len,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl sealed::PinnedStorage for MachPinned {
+    type Shared = SharedMach;
+
+    fn new(len: usize) -> io::Result<Self> {
+        mach::Pinned::new(len).map(Self)
+    }
+
+    fn from_slice(data: &[u8]) -> io::Result<Self> {
+        mach::Pinned::from_slice(data).map(Self)
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn mapped_len(&self) -> usize {
+        self.0.mapped_len()
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+
+    fn into_shared(self) -> io::Result<SharedMach> {
+        self.0.into_discardable().map(Mach).map(SharedMach::new)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl sealed::SharedStorage for SharedMach {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn mapped_len(&self) -> usize {
+        self.mapped_len
+    }
+
+    fn read_range_shared(&self, offset: usize, dst: &mut [u8]) -> Result<bool, OutOfBounds> {
+        check_range(offset, dst.len(), self.len)?;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(guard.0.read_range_checked(offset, dst))
+    }
+
+    #[cfg(test)]
+    fn force_discard_shared(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0.force_discard();
+    }
+}
+
+#[cfg(target_os = "macos")]
 impl sealed::Storage for Mach {
+    type Pinned = MachPinned;
+    type Shared = SharedMach;
+
     fn mapped_len_for(len: usize) -> io::Result<usize> {
         mach::Discardable::mapped_len_for(len)
     }
@@ -251,6 +486,10 @@ impl sealed::Storage for Mach {
 
     fn new_with(len: usize, init: impl FnOnce(&mut [u8]) -> io::Result<()>) -> io::Result<Self> {
         mach::Discardable::new_with(len, init).map(Self)
+    }
+
+    fn into_shared(self) -> Self::Shared {
+        SharedMach::new(self)
     }
 
     fn len(&self) -> usize {
@@ -301,7 +540,94 @@ impl WinOffer {
 }
 
 #[cfg(windows)]
+#[derive(Debug)]
+pub struct WinOfferPinned(win_offer::Pinned);
+
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct SharedWinOffer {
+    inner: Mutex<WinOffer>,
+    len: usize,
+    mapped_len: usize,
+}
+
+#[cfg(windows)]
+impl SharedWinOffer {
+    fn new(offer: WinOffer) -> Self {
+        let len = offer.0.len();
+        let mapped_len = offer.0.mapped_len();
+        Self {
+            inner: Mutex::new(offer),
+            len,
+            mapped_len,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl sealed::PinnedStorage for WinOfferPinned {
+    type Shared = SharedWinOffer;
+
+    fn new(len: usize) -> io::Result<Self> {
+        win_offer::Pinned::new(len).map(Self)
+    }
+
+    fn from_slice(data: &[u8]) -> io::Result<Self> {
+        win_offer::Pinned::from_slice(data).map(Self)
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn mapped_len(&self) -> usize {
+        self.0.mapped_len()
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+
+    fn into_shared(self) -> io::Result<SharedWinOffer> {
+        self.0
+            .into_discardable()
+            .map(WinOffer)
+            .map(SharedWinOffer::new)
+    }
+}
+
+#[cfg(windows)]
+impl sealed::SharedStorage for SharedWinOffer {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn mapped_len(&self) -> usize {
+        self.mapped_len
+    }
+
+    fn read_range_shared(&self, offset: usize, dst: &mut [u8]) -> Result<bool, OutOfBounds> {
+        check_range(offset, dst.len(), self.len)?;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(guard.0.read_range_checked(offset, dst))
+    }
+
+    #[cfg(test)]
+    fn force_discard_shared(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0.force_discard();
+    }
+}
+
+#[cfg(windows)]
 impl sealed::Storage for WinOffer {
+    type Pinned = WinOfferPinned;
+    type Shared = SharedWinOffer;
+
     fn mapped_len_for(len: usize) -> io::Result<usize> {
         win_offer::Discardable::mapped_len_for(len)
     }
@@ -312,6 +638,10 @@ impl sealed::Storage for WinOffer {
 
     fn new_with(len: usize, init: impl FnOnce(&mut [u8]) -> io::Result<()>) -> io::Result<Self> {
         win_offer::Discardable::new_with(len, init).map(Self)
+    }
+
+    fn into_shared(self) -> Self::Shared {
+        SharedWinOffer::new(self)
     }
 
     fn len(&self) -> usize {
@@ -372,10 +702,93 @@ pub type DefaultBackend = Madvise;
 
 #[cfg(test)]
 mod tests {
-    use super::sealed::Storage;
+    use std::sync::Arc;
+
+    use super::sealed::{PinnedStorage, SharedStorage, Storage};
     use super::*;
 
+    fn run_pinned_and_shared_contract<B: Storage>() {
+        // Empty pinned buffer allocates nothing and seals cleanly.
+        let mut empty = B::Pinned::new(0).unwrap();
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.mapped_len(), 0);
+        assert!(empty.as_slice().is_empty());
+        assert!(empty.as_mut_slice().is_empty());
+        let empty_shared = empty.into_shared().unwrap();
+        assert_eq!(empty_shared.read_all_shared().as_deref(), Some(&[][..]));
+
+        // Dropping a pinned mapping without sealing frees it cleanly.
+        let mut dropped = B::Pinned::new(16).unwrap();
+        dropped.as_mut_slice().fill(0xab);
+        assert_eq!(dropped.as_slice(), &[0xab; 16]);
+        drop(dropped);
+
+        // Multi-page pinned buffer can be read concurrently across threads
+        // before sealing, and then read concurrently after sealing.
+        let ps = B::mapped_len_for(1).unwrap();
+        let len = ps * 3 + 19;
+        let expected: Vec<u8> = (0..len).map(|i| ((i * 29 + 1) % 251) as u8).collect();
+        let mut pinned = B::Pinned::new(len).unwrap();
+        assert_eq!(pinned.len(), len);
+        assert_eq!(pinned.mapped_len(), ps * 4);
+        assert!(pinned.as_slice().iter().all(|&b| b == 0));
+        pinned.as_mut_slice().copy_from_slice(&expected);
+
+        let pinned_arc = Arc::new(pinned);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let p = Arc::clone(&pinned_arc);
+                let exp = &expected;
+                s.spawn(move || {
+                    assert_eq!(p.as_slice(), exp.as_slice());
+                });
+            }
+        });
+        let pinned = Arc::try_unwrap(pinned_arc).expect("sole pinned owner");
+        let shared = Arc::new(pinned.into_shared().unwrap());
+        assert_eq!(shared.len(), len);
+        assert_eq!(shared.mapped_len(), ps * 4);
+
+        std::thread::scope(|s| {
+            for tid in 0..4usize {
+                let sh = Arc::clone(&shared);
+                let exp = &expected;
+                s.spawn(move || {
+                    assert_eq!(sh.read_all_shared().as_deref(), Some(exp.as_slice()));
+                    let off = tid * (ps / 2) + 5;
+                    let mut sub = vec![0u8; 64];
+                    assert_eq!(sh.read_range_shared(off, &mut sub), Ok(true));
+                    assert_eq!(sub, exp[off..off + 64]);
+                });
+            }
+        });
+
+        // Out-of-bounds read returns Err without discarding.
+        let mut buf = [0u8; 4];
+        assert!(shared.read_range_shared(len - 2, &mut buf).is_err());
+
+        // Forced discard is detected via shared read.
+        shared.force_discard_shared();
+        assert_eq!(shared.read_all_shared(), None);
+
+        // `from_slice` handles all-zero and non-zero pages cleanly.
+        let mut sparse = vec![0u8; ps * 3];
+        sparse[ps * 2 + 7] = 0x5c;
+        let from_sl = B::Pinned::from_slice(&sparse).unwrap();
+        assert_eq!(from_sl.as_slice(), sparse.as_slice());
+        let sh2 = from_sl.into_shared().unwrap();
+        assert_eq!(sh2.read_all_shared().as_deref(), Some(sparse.as_slice()));
+
+        // `into_shared` converts directly created discardable storage too.
+        let direct = B::new(b"direct").unwrap().into_shared();
+        assert_eq!(
+            direct.read_all_shared().as_deref(),
+            Some(b"direct".as_slice())
+        );
+    }
+
     fn run_storage_contract<B: Storage>(page_size_of: fn(&B) -> usize) {
+        run_pinned_and_shared_contract::<B>();
         let mut d = B::new(&[1, 2, 3, 4]).unwrap();
         let mut buf = [0u8; 2];
 

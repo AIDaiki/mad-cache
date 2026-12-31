@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Igor Pavlychev
+// Copyright (C) 2026 The Android Open Source Project
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -105,6 +105,181 @@ fn mach_error(op: &str, kr: KernReturn) -> io::Error {
     io::Error::new(kind, format!("{op} failed with kern_return_t {kr}"))
 }
 
+/// Non-discardable Mach VM allocation (`VM_PURGABLE_NONVOLATILE`) that can be
+/// safely borrowed as `&[u8]` / `&mut [u8]` before becoming volatile.
+pub(crate) struct Pinned {
+    /// Base pointer of the Mach VM object, or dangling when `mapped_len == 0`.
+    ptr: NonNull<u8>,
+    /// Logical length of the slice.
+    len: usize,
+    /// Page-rounded length of the Mach allocation in bytes (or `0`).
+    mapped_len: usize,
+}
+
+// SAFETY: `Pinned` uniquely owns its Mach VM allocation and
+// `mach_vm_deallocate` may be called from any thread in the same task.
+#[allow(unsafe_code)]
+unsafe impl Send for Pinned {}
+
+// SAFETY: Shared references only read immutable metadata and non-volatile
+// pages; mutation requires `&mut self`, and marking the mapping volatile
+// consumes `self` by value.
+#[allow(unsafe_code)]
+unsafe impl Sync for Pinned {}
+
+impl fmt::Debug for Pinned {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MachPinned")
+            .field("len", &self.len)
+            .field("mapped_len", &self.mapped_len)
+            .finish()
+    }
+}
+
+impl Pinned {
+    /// Allocates a fresh zero-initialized non-volatile Mach VM object of `len`
+    /// bytes.
+    pub(crate) fn new(len: usize) -> io::Result<Self> {
+        let mapped_len = Discardable::mapped_len_for(len)?;
+        if mapped_len == 0 {
+            return Ok(Self {
+                ptr: NonNull::dangling(),
+                len: 0,
+                mapped_len: 0,
+            });
+        }
+
+        let task = current_task();
+        let mut address: MachVmAddress = 0;
+        // SAFETY: `mapped_len` is non-zero and page-aligned; `&mut address` is
+        // valid and `VM_FLAGS_ANYWHERE | VM_FLAGS_PURGABLE` allocates a fresh
+        // non-volatile purgeable VM object owned by this task.
+        #[allow(unsafe_code)]
+        let kr = unsafe {
+            mach_vm_allocate(
+                task,
+                &mut address,
+                mapped_len as MachVmSize,
+                VM_FLAGS_ANYWHERE | VM_FLAGS_PURGABLE,
+            )
+        };
+        if kr != KERN_SUCCESS {
+            return Err(mach_error("mach_vm_allocate", kr));
+        }
+
+        let ptr = usize::try_from(address)
+            .ok()
+            .and_then(|addr| NonNull::new(addr as *mut u8));
+        let Some(ptr) = ptr else {
+            // SAFETY: `address` and `mapped_len` came from the successful
+            // `mach_vm_allocate` call immediately above.
+            #[allow(unsafe_code)]
+            unsafe {
+                let _ = mach_vm_deallocate(task, address, mapped_len as MachVmSize);
+            }
+            return Err(io::Error::other(
+                "mach_vm_allocate returned an unrepresentable or null address",
+            ));
+        };
+
+        Ok(Self {
+            ptr,
+            len,
+            mapped_len,
+        })
+    }
+
+    /// Allocates a non-volatile Mach VM object initialized from `data`.
+    pub(crate) fn from_slice(data: &[u8]) -> io::Result<Self> {
+        let mut pinned = Self::new(data.len())?;
+        pinned.as_mut_slice().copy_from_slice(data);
+        Ok(pinned)
+    }
+
+    /// Returns the logical byte length of the slice.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns the OS-mapped byte length of the Mach allocation.
+    pub(crate) fn mapped_len(&self) -> usize {
+        self.mapped_len
+    }
+
+    /// Borrows the non-volatile allocation as an immutable byte slice.
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        if self.len == 0 {
+            return &[];
+        }
+        // SAFETY: `self` owns a live, zero-filled, non-volatile Mach
+        // allocation with `self.len <= self.mapped_len <= isize::MAX`.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::slice::from_raw_parts(self.ptr.as_ptr(), self.len)
+        }
+    }
+
+    /// Borrows the non-volatile allocation as a mutable byte slice.
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.len == 0 {
+            return &mut [];
+        }
+        // SAFETY: `self` exclusively owns a live, zero-filled, non-volatile
+        // Mach allocation with `self.len <= self.mapped_len <= isize::MAX`.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len)
+        }
+    }
+
+    /// Transitions the Mach object to `VM_PURGABLE_VOLATILE`.
+    pub(crate) fn into_discardable(mut self) -> io::Result<Discardable> {
+        let ptr = self.ptr;
+        let len = self.len;
+        let mapped_len = self.mapped_len;
+        // Transfer ownership before marking volatile so `Discardable`'s `Drop`
+        // frees the mapping on error and `Pinned::drop` is a no-op.
+        self.mapped_len = 0;
+        let buf = Discardable {
+            ptr,
+            len,
+            mapped_len,
+            purged: false,
+        };
+        if mapped_len != 0 {
+            let task = current_task();
+            let address = buf.ptr.as_ptr() as usize as MachVmAddress;
+            let mut state = VOLATILE_STATE;
+            // SAFETY: `address` is the base of the live purgeable VM object
+            // owned by `buf`, and `&mut state` is a valid writable pointer.
+            #[allow(unsafe_code)]
+            let kr = unsafe {
+                mach_vm_purgable_control(task, address, VM_PURGABLE_SET_STATE, &mut state)
+            };
+            if kr != KERN_SUCCESS {
+                return Err(mach_error("mach_vm_purgable_control(VOLATILE)", kr));
+            }
+        }
+        Ok(buf)
+    }
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        if self.mapped_len != 0 {
+            let task = current_task();
+            let address = self.ptr.as_ptr() as usize as MachVmAddress;
+            // SAFETY: `address` and `self.mapped_len` came from a successful
+            // `mach_vm_allocate` in `Pinned::new`, and `Drop` runs at most
+            // once.
+            #[allow(unsafe_code)]
+            unsafe {
+                let _ = mach_vm_deallocate(task, address, self.mapped_len as MachVmSize);
+            }
+        }
+    }
+}
+
 /// macOS Mach purgeable virtual-memory byte buffer.
 pub(crate) struct Discardable {
     /// Base pointer of the Mach VM object, or dangling when `mapped_len == 0`.
@@ -175,77 +350,9 @@ impl Discardable {
         len: usize,
         init: impl FnOnce(&mut [u8]) -> io::Result<()>,
     ) -> io::Result<Self> {
-        let mapped_len = Self::mapped_len_for(len)?;
-        if mapped_len == 0 {
-            init(&mut [])?;
-            return Ok(Self {
-                ptr: NonNull::dangling(),
-                len: 0,
-                mapped_len: 0,
-                purged: false,
-            });
-        }
-
-        let task = current_task();
-        let mut address: MachVmAddress = 0;
-        // SAFETY: `mapped_len` is non-zero and page-aligned; `&mut address` is
-        // valid and `VM_FLAGS_ANYWHERE | VM_FLAGS_PURGABLE` allocates a fresh
-        // non-volatile purgeable VM object owned by this task.
-        #[allow(unsafe_code)]
-        let kr = unsafe {
-            mach_vm_allocate(
-                task,
-                &mut address,
-                mapped_len as MachVmSize,
-                VM_FLAGS_ANYWHERE | VM_FLAGS_PURGABLE,
-            )
-        };
-        if kr != KERN_SUCCESS {
-            return Err(mach_error("mach_vm_allocate", kr));
-        }
-
-        let ptr = usize::try_from(address)
-            .ok()
-            .and_then(|addr| NonNull::new(addr as *mut u8));
-        let Some(ptr) = ptr else {
-            // SAFETY: `address` and `mapped_len` came from the successful
-            // `mach_vm_allocate` call immediately above.
-            #[allow(unsafe_code)]
-            unsafe {
-                let _ = mach_vm_deallocate(task, address, mapped_len as MachVmSize);
-            }
-            return Err(io::Error::other(
-                "mach_vm_allocate returned an unrepresentable or null address",
-            ));
-        };
-
-        // Own the mapping before calling user code so errors and unwinding
-        // both run `Drop`.
-        let buf = Self {
-            ptr,
-            len,
-            mapped_len,
-            purged: false,
-        };
-
-        // SAFETY: `buf` exclusively owns a fresh, zero-filled, non-volatile
-        // Mach allocation. `len <= mapped_len <= isize::MAX`. The mutable
-        // borrow ends before the object is made volatile below.
-        #[allow(unsafe_code)]
-        let dst = unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), len) };
-        init(dst)?;
-
-        let mut state = VOLATILE_STATE;
-        // SAFETY: `address` is the base of the live purgeable VM object owned
-        // by `buf`, and `&mut state` is a valid writable pointer.
-        #[allow(unsafe_code)]
-        let kr =
-            unsafe { mach_vm_purgable_control(task, address, VM_PURGABLE_SET_STATE, &mut state) };
-        if kr != KERN_SUCCESS {
-            return Err(mach_error("mach_vm_purgable_control(VOLATILE)", kr));
-        }
-
-        Ok(buf)
+        let mut pinned = Pinned::new(len)?;
+        init(pinned.as_mut_slice())?;
+        pinned.into_discardable()
     }
 
     /// Returns the logical byte length of the stored slice.

@@ -24,17 +24,28 @@ discardable-memory primitives on macOS and Windows. Priorities, in order:
 | `Cargo.toml`                         | Crate manifest (`mad-cache` library)              |
 | `src/lib.rs`                         | Library root                                      |
 | `src/cache.rs`                       | Safe `HashCache` and `BTreeCache` wrappers        |
+| `src/concurrent.rs`                  | Concurrent sync/async cache module root           |
+| `src/concurrent/flight.rs`           | Single-flight engine, `PinnedBuf`, `CachedSlice`  |
+| `src/concurrent/traits.rs`           | Sibling `SyncCache` and `AsyncCache` traits/views |
+| `src/concurrent/map.rs`              | Concurrent `HashCache` and `BTreeCache`           |
+| `src/concurrent/dash.rs`             | Optional `DashMap`-backed `concurrent::DashCache` |
 | `src/typed.rs`                       | Optional typed caches for values and slice DSTs  |
 | `src/evict.rs`                       | Safe eviction policies (`NoEviction`, `Sieve`, `Lru`) |
 | `src/sys.rs`                         | Safe facade, sealed `Backend` trait, and wrappers |
 | `src/sys/madvise.rs`                 | Shared sentinel-verified backend (`MADV_FREE` etc.) |
 | `src/sys/mach.rs`                    | macOS Mach `mach_vm_purgable_control` backend     |
 | `src/sys/win_offer.rs`               | Windows `OfferVirtualMemory` / `ReclaimVirtualMemory` |
+| `examples/async_generic.rs`          | Shared sync/async cache example using `async-generic` |
 | `examples/bench_backends.rs`         | Cross-backend throughput/latency benchmark        |
+| `examples/bisync2/`                  | Shared sync/async cache example using `bisync2`   |
+| `examples/maybe_async/`              | Shared sync/async cache example using `maybe-async` |
+| `examples/maybe_async_cfg2.rs`       | Shared sync/async cache example using `maybe-async-cfg2` |
+| `examples/recursive_archive.rs`      | Mixed sync+async recursive archive cache example  |
 | `examples/stress_256gib.rs`          | 256 GiB oversubscription stress test              |
 | `docs/ideas.md`                      | Design decisions, open questions, and ideas       |
 | `docs/plan.md`                       | Ordered development plan                          |
 | `docs/research/eviction.md`          | Eviction strategy research behind D8 and D9       |
+| `docs/research/concurrent.md`        | Concurrent sync/async cache research (D17–D20)    |
 | `docs/research/macos-backends.md`    | macOS 50-round `madvise` vs Mach benchmarks (D12) |
 | `docs/research/windows-backends.md`  | Windows 50-round `MEM_RESET` vs offer benchmarks (D13) |
 | `docs/research/overcommit-256gib.md` | 256 GiB oversubscription test results (D10)       |
@@ -73,8 +84,9 @@ Keep this table up to date when adding files or modules.
 * Use newer stable features when they help. Don't rewrite code just to lower
   the MSRV or aim to support compilers more than a year old.
 * Use the latest versions of dependencies, and keep the list of dependencies
-  as short as possible. Target-gate OS bindings and keep `zerocopy` optional
-  for library users. The `typed` API must not expose discardable references.
+  as short as possible. Target-gate OS bindings and keep `zerocopy` and
+  `dashmap` optional for library users. The `typed` API must not expose
+  discardable references.
 
 ## Checks
 
@@ -93,9 +105,9 @@ Also run these checks with `--all-features` (except `cargo fmt`) to cover
 ## Coding conventions
 
 * Every source file starts with the Apache 2.0 license header
-  (`Copyright (C) 2026 Igor Pavlychev`). Copied helper scripts such as
-  `hooks/commit-msg` keep their original copyright header. Markdown files
-  don't have a license header.
+  (`Copyright (C) 2026 The Android Open Source Project`). Copied helper
+  scripts such as `hooks/commit-msg` keep their original copyright header.
+  Markdown files don't have a license header.
 * Library code never prints anything.
 * Use checked arithmetic for offsets, lengths, and page rounding.
 * All public items have doc comments (`missing_docs` is enabled).

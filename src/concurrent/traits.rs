@@ -1,0 +1,788 @@
+// Copyright (C) 2026 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Sibling synchronous and asynchronous cache traits ([`SyncCache`] /
+//! [`blocking::Cache`] and [`AsyncCache`] / [`asynchronous::Cache`]) sharing
+//! non-waiting metadata and management operations via [`ConcurrentCache`].
+//!
+//! Designed for mirror compatibility with `bisync2`, `async-generic`,
+//! `maybe-async`, and `maybe-async-cfg2`.
+
+#![forbid(unsafe_code)]
+
+use std::future::Future;
+use std::io;
+use std::ops::RangeBounds;
+use std::sync::Arc;
+
+use super::flight::{AccessError, Allocator, CachedSlice, PinnedBuf};
+use crate::{Backend, OutOfBounds, Policy};
+
+/// Common non-waiting metadata and management operations shared by both
+/// [`SyncCache`] and [`AsyncCache`].
+///
+/// Defining these operations on a shared supertrait keeps calls such as
+/// `cache.len()`, `cache.remove(&k)`, and `cache.clear()` unambiguous even
+/// when both [`SyncCache`] and [`AsyncCache`] are in scope on an `Arc<C>`.
+pub trait ConcurrentCache<K>: Send + Sync {
+    /// Platform discardable-memory storage backend.
+    type Backend: Backend + 'static;
+
+    /// Returns the active [`Policy`].
+    fn policy(&self) -> Policy;
+
+    /// Returns the number of sealed entries currently tracked in metadata.
+    fn len(&self) -> usize;
+
+    /// Returns `true` if no sealed entries are currently tracked in metadata.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the sum of logical byte lengths across tracked entries.
+    fn logical_bytes(&self) -> usize;
+
+    /// Returns the sum of OS-mapped discardable bytes across tracked entries.
+    fn mapped_bytes(&self) -> usize;
+
+    /// Returns `true` if `key` currently has a sealed entry in metadata.
+    fn contains_key(&self, key: &K) -> bool;
+
+    /// Returns the logical byte length of the sealed entry for `key`, if any.
+    fn slice_len(&self, key: &K) -> Option<usize>;
+
+    /// Removes `key` from the cache (and detaches any in-flight production),
+    /// returning `true` if a sealed entry was removed.
+    fn remove(&self, key: &K) -> bool;
+
+    /// Removes all entries and detaches any in-flight productions.
+    fn clear(&self);
+
+    /// Allocates a temporarily non-discardable OS mapping of `len` zeroed
+    /// bytes compatible with this cache's backend.
+    fn alloc_buf(&self, len: usize) -> io::Result<PinnedBuf<Self::Backend>> {
+        PinnedBuf::new(len)
+    }
+
+    /// Copies `data` into discardable memory under `key`, replacing any
+    /// existing entry. All allocation and copying occur outside cache locks.
+    fn insert(&self, key: K, data: &[u8]) -> io::Result<bool>;
+
+    /// Seals `buf` into discardable memory and installs it under `key`,
+    /// replacing any existing entry. Sealing occurs outside cache locks.
+    fn insert_pinned(&self, key: K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool>;
+}
+
+/// Synchronous (blocking) concurrent cache interface.
+///
+/// Mirrors [`AsyncCache`] method-for-method (with identical names, argument
+/// orders, and return types modulo `async`/`.await`) so generic code can use
+/// `bisync2`, `async-generic`, `maybe-async`, or `maybe-async-cfg2` by
+/// swapping between [`blocking::Cache`] and [`asynchronous::Cache`].
+pub trait SyncCache<K>: ConcurrentCache<K> {
+    /// Builds a value directly into a [`PinnedBuf`] via `produce` and installs
+    /// it under `key`, replacing any existing entry.
+    fn try_insert_with<P>(&self, key: K, produce: P) -> io::Result<bool>
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> io::Result<PinnedBuf<Self::Backend>>,
+    {
+        let buf = produce(Allocator::new())?;
+        self.insert_pinned(key, buf)
+    }
+
+    /// Core three-callback single-flight access:
+    ///
+    /// 1. On miss, one caller runs `produce` to populate a temporarily
+    ///    non-discardable [`PinnedBuf`] while concurrent callers wait. Once
+    ///    ready, the producer and all waiters invoke `use_data` directly on
+    ///    that pinned mapping without calling `alloc_buf`. When the last
+    ///    pinned [`CachedSlice`] drops, the mapping is sealed into
+    ///    OS-discardable memory outside all cache locks.
+    /// 2. If `key` is already in OS-discardable memory, `alloc_buf(len)`
+    ///    provides a writable buffer of at least `len` bytes, the cache copies
+    ///    and verifies the bytes outside all cache locks, and `use_data` runs
+    ///    on the verified [`CachedSlice`]. If OS reclamation is detected, the
+    ///    dead entry is lazily removed and the lookup retries.
+    ///
+    /// No cache, eviction, or shard lock is held during `produce`, `use_data`,
+    /// `alloc_buf`, or waiting, so callbacks may recursively access the same
+    /// cache on distinct keys without deadlocking.
+    fn get_or_try_insert_with_buf<P, U, A, Buf, R, E>(
+        &self,
+        key: K,
+        produce: P,
+        use_data: U,
+        alloc_buf: A,
+    ) -> Result<R, AccessError<E>>
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> Result<PinnedBuf<Self::Backend>, E>,
+        U: FnOnce(CachedSlice<Buf, Self::Backend>) -> Result<R, E>,
+        A: FnOnce(usize) -> Result<Buf, E>,
+        Buf: AsRef<[u8]> + AsMut<[u8]>;
+
+    /// Two-callback fallible access built on [`Self::get_or_try_insert_with_buf`],
+    /// using a newly allocated `Vec<u8>` only when reading from already-sealed
+    /// OS-discardable memory.
+    fn get_or_try_insert<P, U, R, E>(&self, key: K, produce: P, use_data: U) -> Result<R, E>
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> Result<PinnedBuf<Self::Backend>, E>,
+        U: FnOnce(CachedSlice<Vec<u8>, Self::Backend>) -> Result<R, E>,
+    {
+        match self.get_or_try_insert_with_buf(key, produce, use_data, |len| Ok(vec![0u8; len])) {
+            Ok(val) => Ok(val),
+            Err(AccessError::Callback(err)) => Err(err),
+            Err(AccessError::BufferTooSmall { .. }) => {
+                unreachable!("vec![0u8; len] always has length `len`")
+            }
+        }
+    }
+
+    /// Two-callback access with an `io::Result` producer and an infallible
+    /// consumer, using a default `Vec<u8>` copy buffer on discardable hits.
+    fn get_or_insert<P, U, R>(&self, key: K, produce: P, use_data: U) -> io::Result<R>
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> io::Result<PinnedBuf<Self::Backend>>,
+        U: FnOnce(CachedSlice<Vec<u8>, Self::Backend>) -> R,
+    {
+        self.get_or_try_insert(key, produce, |data| Ok(use_data(data)))
+    }
+
+    /// Two-callback access (`produce` + `alloc_buf`) returning the verified
+    /// [`CachedSlice`] handle directly without a consumer callback.
+    ///
+    /// Keeping a pinned [`CachedSlice`] alive keeps the underlying OS mapping
+    /// non-discardable until the last pinned handle is dropped.
+    fn get_or_try_fetch_with_buf<P, A, Buf, E>(
+        &self,
+        key: K,
+        produce: P,
+        alloc_buf: A,
+    ) -> Result<CachedSlice<Buf, Self::Backend>, AccessError<E>>
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> Result<PinnedBuf<Self::Backend>, E>,
+        A: FnOnce(usize) -> Result<Buf, E>,
+        Buf: AsRef<[u8]> + AsMut<[u8]>,
+    {
+        self.get_or_try_insert_with_buf(key, produce, Ok, alloc_buf)
+    }
+
+    /// One-callback fallible access returning a verified [`CachedSlice`]
+    /// (zero-copy pinned lease on miss/waiter paths, `Vec<u8>` copy on
+    /// already-discardable hits).
+    fn get_or_try_fetch<P, E>(
+        &self,
+        key: K,
+        produce: P,
+    ) -> Result<CachedSlice<Vec<u8>, Self::Backend>, E>
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> Result<PinnedBuf<Self::Backend>, E>,
+    {
+        self.get_or_try_insert(key, produce, Ok)
+    }
+
+    /// One-callback `io::Result` access returning a verified [`CachedSlice`].
+    fn get_or_fetch<P>(&self, key: K, produce: P) -> io::Result<CachedSlice<Vec<u8>, Self::Backend>>
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> io::Result<PinnedBuf<Self::Backend>>,
+    {
+        self.get_or_try_fetch(key, produce)
+    }
+
+    /// Copies the entire cached slice for `key` into a newly allocated
+    /// `Vec<u8>`.
+    fn get(&self, key: &K) -> Option<Vec<u8>>;
+
+    /// Copies the entire cached slice for `key` into `dst`, reusing capacity.
+    fn get_into(&self, key: &K, dst: &mut Vec<u8>) -> bool;
+
+    /// Copies `range` of the cached slice for `key` into a newly allocated
+    /// `Vec<u8>`.
+    fn get_range<Rg>(&self, key: &K, range: Rg) -> Result<Option<Vec<u8>>, OutOfBounds>
+    where
+        Rg: RangeBounds<usize>;
+
+    /// Copies `slice[offset..offset + dst.len()]` for `key` into `dst` and
+    /// verifies that every touched page is still intact.
+    fn get_range_into(&self, key: &K, offset: usize, dst: &mut [u8]) -> Result<bool, OutOfBounds>;
+}
+
+/// Asynchronous concurrent cache interface.
+///
+/// Mirrors [`SyncCache`] method-for-method so generic code can use `bisync2`,
+/// `async-generic`, `maybe-async`, or `maybe-async-cfg2` by swapping between
+/// [`asynchronous::Cache`] and [`blocking::Cache`]. Returned futures are
+/// `Send` for multithreaded executors such as Tokio.
+pub trait AsyncCache<K>: ConcurrentCache<K> {
+    /// Builds a value asynchronously into a [`PinnedBuf`] via `produce` and
+    /// installs it under `key`, replacing any existing entry.
+    fn try_insert_with<P, PFut>(
+        &self,
+        key: K,
+        produce: P,
+    ) -> impl Future<Output = io::Result<bool>> + Send
+    where
+        K: Send,
+        P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+        PFut: Future<Output = io::Result<PinnedBuf<Self::Backend>>> + Send,
+    {
+        async move {
+            let buf = produce(Allocator::new()).await?;
+            self.insert_pinned(key, buf)
+        }
+    }
+
+    /// Asynchronous sibling of [`SyncCache::get_or_try_insert_with_buf`].
+    ///
+    /// Waits on in-flight producers (whether sync or async) without blocking
+    /// the executor thread. Dropping a waiting or producing future cleans up
+    /// its registration or detaches the flight so remaining waiters can retry.
+    fn get_or_try_insert_with_buf<P, PFut, U, UFut, A, AFut, Buf, R, E>(
+        &self,
+        key: K,
+        produce: P,
+        use_data: U,
+        alloc_buf: A,
+    ) -> impl Future<Output = Result<R, AccessError<E>>> + Send
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+        PFut: Future<Output = Result<PinnedBuf<Self::Backend>, E>> + Send,
+        U: FnOnce(CachedSlice<Buf, Self::Backend>) -> UFut + Send,
+        UFut: Future<Output = Result<R, E>> + Send,
+        A: FnOnce(usize) -> AFut + Send,
+        AFut: Future<Output = Result<Buf, E>> + Send,
+        Buf: AsRef<[u8]> + AsMut<[u8]> + Send,
+        R: Send,
+        E: Send;
+
+    /// Asynchronous sibling of [`SyncCache::get_or_try_insert`].
+    fn get_or_try_insert<P, PFut, U, UFut, R, E>(
+        &self,
+        key: K,
+        produce: P,
+        use_data: U,
+    ) -> impl Future<Output = Result<R, E>> + Send
+    where
+        K: Send,
+        P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+        PFut: Future<Output = Result<PinnedBuf<Self::Backend>, E>> + Send,
+        U: FnOnce(CachedSlice<Vec<u8>, Self::Backend>) -> UFut + Send,
+        UFut: Future<Output = Result<R, E>> + Send,
+        R: Send,
+        E: Send,
+    {
+        async move {
+            match self
+                .get_or_try_insert_with_buf(key, produce, use_data, |len| async move {
+                    Ok(vec![0u8; len])
+                })
+                .await
+            {
+                Ok(val) => Ok(val),
+                Err(AccessError::Callback(err)) => Err(err),
+                Err(AccessError::BufferTooSmall { .. }) => {
+                    unreachable!("vec![0u8; len] always has length `len`")
+                }
+            }
+        }
+    }
+
+    /// Asynchronous sibling of [`SyncCache::get_or_insert`].
+    fn get_or_insert<P, PFut, U, UFut, R>(
+        &self,
+        key: K,
+        produce: P,
+        use_data: U,
+    ) -> impl Future<Output = io::Result<R>> + Send
+    where
+        K: Send,
+        P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+        PFut: Future<Output = io::Result<PinnedBuf<Self::Backend>>> + Send,
+        U: FnOnce(CachedSlice<Vec<u8>, Self::Backend>) -> UFut + Send,
+        UFut: Future<Output = R> + Send,
+        R: Send,
+    {
+        self.get_or_try_insert(key, produce, |data| async move { Ok(use_data(data).await) })
+    }
+
+    /// Asynchronous sibling of [`SyncCache::get_or_try_fetch_with_buf`].
+    fn get_or_try_fetch_with_buf<P, PFut, A, AFut, Buf, E>(
+        &self,
+        key: K,
+        produce: P,
+        alloc_buf: A,
+    ) -> impl Future<Output = Result<CachedSlice<Buf, Self::Backend>, AccessError<E>>> + Send
+    where
+        K: Send,
+        P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+        PFut: Future<Output = Result<PinnedBuf<Self::Backend>, E>> + Send,
+        A: FnOnce(usize) -> AFut + Send,
+        AFut: Future<Output = Result<Buf, E>> + Send,
+        Buf: AsRef<[u8]> + AsMut<[u8]> + Send,
+        E: Send,
+    {
+        self.get_or_try_insert_with_buf(key, produce, |data| async move { Ok(data) }, alloc_buf)
+    }
+
+    /// Asynchronous sibling of [`SyncCache::get_or_try_fetch`].
+    ///
+    /// The returned [`CachedSlice`] is `Send + Sync + 'static`, so async tasks
+    /// can move it directly onto a blocking thread pool (for example
+    /// `tokio::task::spawn_blocking`) with zero extra copies.
+    fn get_or_try_fetch<P, PFut, E>(
+        &self,
+        key: K,
+        produce: P,
+    ) -> impl Future<Output = Result<CachedSlice<Vec<u8>, Self::Backend>, E>> + Send
+    where
+        K: Send,
+        P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+        PFut: Future<Output = Result<PinnedBuf<Self::Backend>, E>> + Send,
+        E: Send,
+    {
+        self.get_or_try_insert(key, produce, |data| async move { Ok(data) })
+    }
+
+    /// Asynchronous sibling of [`SyncCache::get_or_fetch`].
+    fn get_or_fetch<P, PFut>(
+        &self,
+        key: K,
+        produce: P,
+    ) -> impl Future<Output = io::Result<CachedSlice<Vec<u8>, Self::Backend>>> + Send
+    where
+        K: Send,
+        P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+        PFut: Future<Output = io::Result<PinnedBuf<Self::Backend>>> + Send,
+    {
+        self.get_or_try_fetch(key, produce)
+    }
+
+    /// Asynchronous sibling of [`SyncCache::get`].
+    fn get(&self, key: &K) -> impl Future<Output = Option<Vec<u8>>> + Send;
+
+    /// Asynchronous sibling of [`SyncCache::get_into`].
+    fn get_into(&self, key: &K, dst: &mut Vec<u8>) -> impl Future<Output = bool> + Send;
+
+    /// Asynchronous sibling of [`SyncCache::get_range`].
+    fn get_range<Rg>(
+        &self,
+        key: &K,
+        range: Rg,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, OutOfBounds>> + Send
+    where
+        Rg: RangeBounds<usize> + Send;
+
+    /// Asynchronous sibling of [`SyncCache::get_range_into`].
+    fn get_range_into(
+        &self,
+        key: &K,
+        offset: usize,
+        dst: &mut [u8],
+    ) -> impl Future<Output = Result<bool, OutOfBounds>> + Send;
+}
+
+/// Synchronous (blocking) trait alias and view wrapper for `bisync2` /
+/// `maybe-async-cfg2` integration.
+pub mod blocking {
+    use std::io;
+    use std::ops::RangeBounds;
+
+    use super::ConcurrentCache;
+    pub use super::SyncCache as Cache;
+    use crate::concurrent::flight::{AccessError, Allocator, CachedSlice, PinnedBuf};
+    use crate::{OutOfBounds, Policy};
+
+    /// Zero-cost synchronous view over a concurrent cache.
+    ///
+    /// Implements only [`Cache`] ([`super::SyncCache`]), allowing mixed
+    /// sync+async code to call blocking methods unambiguously without
+    /// accidentally invoking async methods.
+    #[derive(Debug)]
+    pub struct View<'a, C>(pub(crate) &'a C);
+
+    impl<C> Clone for View<'_, C> {
+        fn clone(&self) -> Self {
+            *self
+        }
+    }
+
+    impl<C> Copy for View<'_, C> {}
+
+    impl<K, C: ConcurrentCache<K>> ConcurrentCache<K> for View<'_, C> {
+        type Backend = C::Backend;
+
+        fn policy(&self) -> Policy {
+            self.0.policy()
+        }
+
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        fn logical_bytes(&self) -> usize {
+            self.0.logical_bytes()
+        }
+
+        fn mapped_bytes(&self) -> usize {
+            self.0.mapped_bytes()
+        }
+
+        fn contains_key(&self, key: &K) -> bool {
+            self.0.contains_key(key)
+        }
+
+        fn slice_len(&self, key: &K) -> Option<usize> {
+            self.0.slice_len(key)
+        }
+
+        fn remove(&self, key: &K) -> bool {
+            self.0.remove(key)
+        }
+
+        fn clear(&self) {
+            self.0.clear();
+        }
+
+        fn insert(&self, key: K, data: &[u8]) -> io::Result<bool> {
+            self.0.insert(key, data)
+        }
+
+        fn insert_pinned(&self, key: K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
+            self.0.insert_pinned(key, buf)
+        }
+    }
+
+    impl<K, C: Cache<K>> Cache<K> for View<'_, C> {
+        fn get_or_try_insert_with_buf<P, U, A, Buf, R, E>(
+            &self,
+            key: K,
+            produce: P,
+            use_data: U,
+            alloc_buf: A,
+        ) -> Result<R, AccessError<E>>
+        where
+            P: FnOnce(Allocator<Self::Backend>) -> Result<PinnedBuf<Self::Backend>, E>,
+            U: FnOnce(CachedSlice<Buf, Self::Backend>) -> Result<R, E>,
+            A: FnOnce(usize) -> Result<Buf, E>,
+            Buf: AsRef<[u8]> + AsMut<[u8]>,
+        {
+            self.0
+                .get_or_try_insert_with_buf(key, produce, use_data, alloc_buf)
+        }
+
+        fn get(&self, key: &K) -> Option<Vec<u8>> {
+            self.0.get(key)
+        }
+
+        fn get_into(&self, key: &K, dst: &mut Vec<u8>) -> bool {
+            self.0.get_into(key, dst)
+        }
+
+        fn get_range<Rg>(&self, key: &K, range: Rg) -> Result<Option<Vec<u8>>, OutOfBounds>
+        where
+            Rg: RangeBounds<usize>,
+        {
+            self.0.get_range(key, range)
+        }
+
+        fn get_range_into(
+            &self,
+            key: &K,
+            offset: usize,
+            dst: &mut [u8],
+        ) -> Result<bool, OutOfBounds> {
+            self.0.get_range_into(key, offset, dst)
+        }
+    }
+}
+
+/// Asynchronous trait alias and view wrapper for `bisync2` /
+/// `maybe-async-cfg2` integration.
+pub mod asynchronous {
+    use std::future::Future;
+    use std::io;
+    use std::ops::RangeBounds;
+
+    pub use super::AsyncCache as Cache;
+    use super::ConcurrentCache;
+    use crate::concurrent::flight::{AccessError, Allocator, CachedSlice, PinnedBuf};
+    use crate::{OutOfBounds, Policy};
+
+    /// Zero-cost asynchronous view over a concurrent cache.
+    ///
+    /// Implements only [`Cache`] ([`super::AsyncCache`]), allowing mixed
+    /// sync+async code to call async methods unambiguously and statically
+    /// preventing accidental blocking calls inside async subsystems.
+    #[derive(Debug)]
+    pub struct View<'a, C>(pub(crate) &'a C);
+
+    impl<C> Clone for View<'_, C> {
+        fn clone(&self) -> Self {
+            *self
+        }
+    }
+
+    impl<C> Copy for View<'_, C> {}
+
+    impl<K, C: ConcurrentCache<K>> ConcurrentCache<K> for View<'_, C> {
+        type Backend = C::Backend;
+
+        fn policy(&self) -> Policy {
+            self.0.policy()
+        }
+
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        fn logical_bytes(&self) -> usize {
+            self.0.logical_bytes()
+        }
+
+        fn mapped_bytes(&self) -> usize {
+            self.0.mapped_bytes()
+        }
+
+        fn contains_key(&self, key: &K) -> bool {
+            self.0.contains_key(key)
+        }
+
+        fn slice_len(&self, key: &K) -> Option<usize> {
+            self.0.slice_len(key)
+        }
+
+        fn remove(&self, key: &K) -> bool {
+            self.0.remove(key)
+        }
+
+        fn clear(&self) {
+            self.0.clear();
+        }
+
+        fn insert(&self, key: K, data: &[u8]) -> io::Result<bool> {
+            self.0.insert(key, data)
+        }
+
+        fn insert_pinned(&self, key: K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
+            self.0.insert_pinned(key, buf)
+        }
+    }
+
+    impl<K, C: Cache<K>> Cache<K> for View<'_, C> {
+        fn get_or_try_insert_with_buf<P, PFut, U, UFut, A, AFut, Buf, R, E>(
+            &self,
+            key: K,
+            produce: P,
+            use_data: U,
+            alloc_buf: A,
+        ) -> impl Future<Output = Result<R, AccessError<E>>> + Send
+        where
+            P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+            PFut: Future<Output = Result<PinnedBuf<Self::Backend>, E>> + Send,
+            U: FnOnce(CachedSlice<Buf, Self::Backend>) -> UFut + Send,
+            UFut: Future<Output = Result<R, E>> + Send,
+            A: FnOnce(usize) -> AFut + Send,
+            AFut: Future<Output = Result<Buf, E>> + Send,
+            Buf: AsRef<[u8]> + AsMut<[u8]> + Send,
+            R: Send,
+            E: Send,
+        {
+            self.0
+                .get_or_try_insert_with_buf(key, produce, use_data, alloc_buf)
+        }
+
+        fn get(&self, key: &K) -> impl Future<Output = Option<Vec<u8>>> + Send {
+            self.0.get(key)
+        }
+
+        fn get_into(&self, key: &K, dst: &mut Vec<u8>) -> impl Future<Output = bool> + Send {
+            self.0.get_into(key, dst)
+        }
+
+        fn get_range<Rg>(
+            &self,
+            key: &K,
+            range: Rg,
+        ) -> impl Future<Output = Result<Option<Vec<u8>>, OutOfBounds>> + Send
+        where
+            Rg: RangeBounds<usize> + Send,
+        {
+            self.0.get_range(key, range)
+        }
+
+        fn get_range_into(
+            &self,
+            key: &K,
+            offset: usize,
+            dst: &mut [u8],
+        ) -> impl Future<Output = Result<bool, OutOfBounds>> + Send {
+            self.0.get_range_into(key, offset, dst)
+        }
+    }
+}
+
+macro_rules! delegate_concurrent_cache {
+    ($($wrapper:tt)+) => {
+        impl<K, C: ConcurrentCache<K> + ?Sized> ConcurrentCache<K> for $($wrapper)+ {
+            type Backend = C::Backend;
+
+            fn policy(&self) -> Policy {
+                (**self).policy()
+            }
+
+            fn len(&self) -> usize {
+                (**self).len()
+            }
+
+            fn logical_bytes(&self) -> usize {
+                (**self).logical_bytes()
+            }
+
+            fn mapped_bytes(&self) -> usize {
+                (**self).mapped_bytes()
+            }
+
+            fn contains_key(&self, key: &K) -> bool {
+                (**self).contains_key(key)
+            }
+
+            fn slice_len(&self, key: &K) -> Option<usize> {
+                (**self).slice_len(key)
+            }
+
+            fn remove(&self, key: &K) -> bool {
+                (**self).remove(key)
+            }
+
+            fn clear(&self) {
+                (**self).clear();
+            }
+
+            fn insert(&self, key: K, data: &[u8]) -> io::Result<bool> {
+                (**self).insert(key, data)
+            }
+
+            fn insert_pinned(&self, key: K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
+                (**self).insert_pinned(key, buf)
+            }
+        }
+    };
+}
+
+macro_rules! delegate_sync_cache {
+    ($($wrapper:tt)+) => {
+        impl<K, C: SyncCache<K> + ?Sized> SyncCache<K> for $($wrapper)+ {
+            fn get_or_try_insert_with_buf<P, U, A, Buf, R, E>(
+                &self,
+                key: K,
+                produce: P,
+                use_data: U,
+                alloc_buf: A,
+            ) -> Result<R, AccessError<E>>
+            where
+                P: FnOnce(Allocator<Self::Backend>) -> Result<PinnedBuf<Self::Backend>, E>,
+                U: FnOnce(CachedSlice<Buf, Self::Backend>) -> Result<R, E>,
+                A: FnOnce(usize) -> Result<Buf, E>,
+                Buf: AsRef<[u8]> + AsMut<[u8]>,
+            {
+                (**self).get_or_try_insert_with_buf(key, produce, use_data, alloc_buf)
+            }
+
+            fn get(&self, key: &K) -> Option<Vec<u8>> {
+                (**self).get(key)
+            }
+
+            fn get_into(&self, key: &K, dst: &mut Vec<u8>) -> bool {
+                (**self).get_into(key, dst)
+            }
+
+            fn get_range<Rg>(&self, key: &K, range: Rg) -> Result<Option<Vec<u8>>, OutOfBounds>
+            where
+                Rg: RangeBounds<usize>,
+            {
+                (**self).get_range(key, range)
+            }
+
+            fn get_range_into(
+                &self,
+                key: &K,
+                offset: usize,
+                dst: &mut [u8],
+            ) -> Result<bool, OutOfBounds> {
+                (**self).get_range_into(key, offset, dst)
+            }
+        }
+    };
+}
+
+macro_rules! delegate_async_cache {
+    ($($wrapper:tt)+) => {
+        impl<K, C: AsyncCache<K> + ?Sized> AsyncCache<K> for $($wrapper)+ {
+            fn get_or_try_insert_with_buf<P, PFut, U, UFut, A, AFut, Buf, R, E>(
+                &self,
+                key: K,
+                produce: P,
+                use_data: U,
+                alloc_buf: A,
+            ) -> impl Future<Output = Result<R, AccessError<E>>> + Send
+            where
+                P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+                PFut: Future<Output = Result<PinnedBuf<Self::Backend>, E>> + Send,
+                U: FnOnce(CachedSlice<Buf, Self::Backend>) -> UFut + Send,
+                UFut: Future<Output = Result<R, E>> + Send,
+                A: FnOnce(usize) -> AFut + Send,
+                AFut: Future<Output = Result<Buf, E>> + Send,
+                Buf: AsRef<[u8]> + AsMut<[u8]> + Send,
+                R: Send,
+                E: Send,
+            {
+                (**self).get_or_try_insert_with_buf(key, produce, use_data, alloc_buf)
+            }
+
+            fn get(&self, key: &K) -> impl Future<Output = Option<Vec<u8>>> + Send {
+                (**self).get(key)
+            }
+
+            fn get_into(&self, key: &K, dst: &mut Vec<u8>) -> impl Future<Output = bool> + Send {
+                (**self).get_into(key, dst)
+            }
+
+            fn get_range<Rg>(
+                &self,
+                key: &K,
+                range: Rg,
+            ) -> impl Future<Output = Result<Option<Vec<u8>>, OutOfBounds>> + Send
+            where
+                Rg: RangeBounds<usize> + Send,
+            {
+                (**self).get_range(key, range)
+            }
+
+            fn get_range_into(
+                &self,
+                key: &K,
+                offset: usize,
+                dst: &mut [u8],
+            ) -> impl Future<Output = Result<bool, OutOfBounds>> + Send {
+                (**self).get_range_into(key, offset, dst)
+            }
+        }
+    };
+}
+
+delegate_concurrent_cache!(&C);
+delegate_concurrent_cache!(Arc<C>);
+delegate_sync_cache!(&C);
+delegate_sync_cache!(Arc<C>);
+delegate_async_cache!(&C);
+delegate_async_cache!(Arc<C>);

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Igor Pavlychev
+// Copyright (C) 2026 The Android Open Source Project
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -31,6 +31,11 @@
 //! The optional `typed` feature adds `typed::HashCache` and
 //! `typed::BTreeCache` for fixed-size values, slices, and slice-tailed structs.
 //!
+//! For multithreaded and async applications, [`concurrent`] provides
+//! lock-free-data caches ([`concurrent::HashCache`], [`concurrent::BTreeCache`],
+//! and optional `concurrent::DashCache` behind `--features dashmap`) and
+//! sibling [`concurrent::SyncCache`] / [`concurrent::AsyncCache`] traits.
+//!
 //! Specific platform backends are also exported under OS submodules (such as
 //! `linux::madvise`, `macos::{madvise, mach}`, and `windows::{mem_reset,
 //! offer}`) so callers and benchmarks can select or compare implementations
@@ -40,6 +45,7 @@
 //! and eviction logic are `#![forbid(unsafe_code)]`.
 
 mod cache;
+pub mod concurrent;
 mod evict;
 mod sys;
 

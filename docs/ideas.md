@@ -168,6 +168,47 @@ planned in [plan.md](plan.md).
   time and check the full DST alignment at insertion, since the header can
   require stricter alignment than its elements.
 
+### Multithreaded and async concurrency
+
+* **D17.** Split platform storage creation in `src/sys/` into two phases via
+  an internal `Pinned` non-discardable OS mapping (`as_slice`, `as_mut_slice`,
+  `into_discardable(self)`) and add a `Shared` concurrent read interface
+  ([research/concurrent.md](research/concurrent.md)). On `Madvise` (default
+  across Linux, macOS, and Windows), `read_range` takes `&self` with zero
+  locking; `Mach` and `WinOffer` synchronize concurrent reads with a
+  per-entry `Mutex`. Consuming `Pinned` by value on `into_discardable`
+  statically guarantees no `&[u8]` borrow can outlive the non-discardable
+  phase.
+* **D18.** Provide one unified sync+async concurrent cache per map backend
+  (`concurrent::HashCache`, `concurrent::BTreeCache`, and optional
+  `concurrent::DashCache` behind `--features dashmap`) rather than separate
+  sync-only, async-only, and mixed types
+  ([research/concurrent.md](research/concurrent.md)). In-flight coordination
+  uses only `std::sync::{Mutex, Condvar}` and `std::task::Waker` / `Future`
+  (zero external async dependencies, runtime-agnostic) and is dropped once an
+  entry seals into discardable memory, leaving zero steady-state wait
+  overhead while supporting mixed sync+async workloads on one shared cache.
+* **D19.** Expose the concurrent cache through a three-callback single-flight
+  core (`get_or_try_insert_with_buf(key, produce, use_data, alloc_buf)`) with
+  simpler convenience methods (`get_or_try_insert`, `get_or_insert`,
+  `get_or_try_fetch_with_buf`, `get_or_try_fetch`, `get_or_fetch`, plus
+  direct read/write methods) layered on top
+  ([research/concurrent.md](research/concurrent.md)). No cache, eviction, or
+  shard lock is ever held across user callbacks, data copies, OS mapping
+  calls, or waits, making recursive callbacks deadlock-free. Producer and
+  waiters share the pinned `mmap` directly via `CachedSlice` without calling
+  `alloc_buf`, and the last consumer seals it into discardable memory.
+* **D20.** Provide two sibling traits with identical method names and mirror
+  signatures — `concurrent::SyncCache<K>` (`blocking::Cache`) and
+  `concurrent::AsyncCache<K>` (`asynchronous::Cache`) — so callers can write
+  sync/async-generic code with `bisync2`, `async-generic`, `maybe-async`, and
+  `maybe-async-cfg2`, plus `.blocking()` and `.asynchronous()` zero-cost
+  views on concrete caches to avoid inherent method shadowing and enforce
+  paradigm isolation ([research/concurrent.md](research/concurrent.md)).
+  `DashCache` uses zero global locks under `Policy::NoEviction` and a strict
+  `evictor_mutex -> DashMap shard` lock hierarchy with generation IDs under
+  bounded policies.
+
 ## Open questions
 
 (None currently.)

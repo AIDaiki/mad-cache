@@ -69,6 +69,42 @@ documented in [ideas.md](ideas.md).
   confirm mem_reset default"
   (Idd2889dc00cdf2922ee632da60fc0ea23df58a290921a2c2145a93682faf91a3).
 
+## Phase 3: Multithreaded and async caches
+
+- [x] **3.1.** Document multithreaded and async cache design decisions,
+  research (`docs/research/concurrent.md`), and Phase 3 plan (D17–D20). Done:
+  "Document concurrent cache design, research, and Phase 3 plan"
+  (I6c4144e9daee566974ac66499d786a65eb76b2b6998dc19ef51be1010d0ed40d).
+- [x] **3.2.** Prefactor `src/sys/` for two-phase `Pinned` allocations and
+  `SharedStorage` concurrent reads (`&self` lock-free reads on `Madvise`,
+  per-entry `Mutex` on `Mach` and `WinOffer`), reusing `Pinned` in `new_with`
+  (D17). Done: "Add two-phase Pinned allocations and SharedStorage reads to
+  sys" (Ie135c50deef57284767d5b5833c5421b9a7c6cd8db585ac37f1e0fdb99d7dc10).
+- [x] **3.3.** Add ABA-safe `Evictor::on_hit_if` in `src/evict.rs` for
+  concurrent hit recording (D20). Done: "Add Evictor::on_hit_if for ABA-safe
+  concurrent hit tracking"
+  (I45591c05cb0d5e18962449e3f3ac52851ba4bf02fbebe91ed7a9a0cd392fc0ef).
+- [x] **3.4.** Implement `#![forbid(unsafe_code)]` concurrent single-flight
+  engine, `PinnedBuf` / `Allocator` / `CachedSlice` / `AccessError`, sibling
+  `SyncCache` (`blocking::Cache`) and `AsyncCache` (`asynchronous::Cache`)
+  traits + views, and `concurrent::{HashCache, BTreeCache}` with the core
+  3-callback and direct APIs (D18, D19, D20). Done: "Add concurrent HashCache,
+  BTreeCache, and SyncCache/AsyncCache traits"
+  (Ie44e7a21cbc83a03e94d8ccdf7628455b032f2be3cbbcf7ee866f00e1355cb86).
+- [x] **3.5.** Add simpler convenience methods (`get_or_try_insert`,
+  `get_or_insert`, `get_or_try_fetch_with_buf`, `get_or_try_fetch`,
+  `get_or_fetch`) built on the 3-callback core (D19, D20). Done: "Add simpler
+  convenience methods built on the three-callback cache core"
+  (I94acd27725a53477ccdd9cf2008945bc195240530870a48fc8011aff4ea941e5).
+- [x] **3.6.** Add optional `dashmap` feature providing `concurrent::DashCache`
+  with lock-free `Policy::NoEviction` and strict lock-hierarchy eviction
+  (D18, D20). Done: "Add optional DashMap-backed concurrent::DashCache"
+  (Ie95d84976d1e43d9e49dfc32455d9861d303e9222aee4f12e4cb29bb9b9ed7dd).
+- [x] **3.7.** Add mixed sync+async recursive archive extraction example and
+  update `README.md`, `CHANGELOG.md`, and `AGENTS.md`. Done: "Add recursive
+  sync+async archive example and document concurrent caches"
+  (I430c9cf3b8af673b7fe75d57f5574866ea3b3f098d629f63f74b1d5b5f5b1d3f).
+
 ## Revisions
 
 * 2026-12-23: initial plan created for `mad-cache` `0.1.0`.
@@ -77,3 +113,4 @@ documented in [ideas.md](ideas.md).
 * 2026-12-23: added step 2.0 and updated steps 2.1/2.2 for D11 (shared
   `src/sys/madvise.rs` plus dual macOS and Windows backends selectable by
   submodule and feature flag).
+* 2026-12-29: added Phase 3 for multithreaded and async caches (D17–D20).

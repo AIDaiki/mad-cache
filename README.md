@@ -21,6 +21,16 @@ automatically under memory pressure.
 * **Optional typed caches.** The `typed` feature supports fixed-size values,
   slices and structs ending in a slice, including reads of individual tail
   elements or ranges without copying the whole value.
+* **Multithreaded and async caches (`concurrent`).** `concurrent::HashCache`,
+  `concurrent::BTreeCache`, and optional `concurrent::DashCache` (behind
+  `--features dashmap`) keep only brief metadata operations under locks while
+  all data production, copying, sentinel scanning, OS advising/unmapping,
+  waiting, and user callbacks run outside locks — preventing deadlocks on
+  recursive callbacks. Each cache supports both synchronous threads and
+  asynchronous tasks on the same instance (zero extra runtime dependencies)
+  and exposes mirror sibling traits (`SyncCache` / `blocking::Cache` and
+  `AsyncCache` / `asynchronous::Cache`) compatible with `bisync2`,
+  `async-generic`, `maybe-async`, and `maybe-async-cfg2`.
 * **Subslice reads.** `get_range_into` and `get_range` copy any subslice into a
   caller buffer or `Vec<u8>`, touching and verifying only the backing pages
   covered by that range. Full-slice `get` and reusable-buffer `get_into` are
@@ -117,7 +127,7 @@ Starting with 0.1.1, enable `typed` for typed caches. Add `zerocopy` with
 
 ```toml
 [dependencies]
-mad-cache = { version = "0.1.1", features = ["typed"] }
+mad-cache = { version = "0.1.2", features = ["typed"] }
 zerocopy = { version = "0.8.66", features = ["derive"] }
 ```
 
@@ -162,6 +172,78 @@ insertion. Empty tails are valid. The writable borrow ends before the OS
 can reclaim the memory. Reads copy and verify the requested data. Use the
 destination only after a successful read.
 
+### Multithreaded and async caches
+
+Starting with 0.1.2, for multithreaded or mixed sync+async workloads, use
+`mad_cache::concurrent` instead of wrapping `HashCache` in a `Mutex`. All heavy
+work — producing multi-megabyte objects, copying and verifying discardable
+bytes, scanning sentinels, unmapping evicted entries, and running user
+callbacks — executes outside cache locks, so recursive cache lookups cannot
+deadlock:
+
+```toml
+[dependencies]
+# `concurrent::HashCache` and `concurrent::BTreeCache` need no extra features.
+# Enable `dashmap` for sharded `concurrent::DashCache`:
+mad-cache = { version = "0.1.2", features = ["dashmap"] }
+```
+
+```rust
+use std::io;
+use std::sync::Arc;
+use mad_cache::Policy;
+use mad_cache::concurrent::{HashCache, SyncCache};
+
+let cache = Arc::new(HashCache::<String>::new(Policy::NoEviction));
+let mut scratch = Vec::new();
+
+// Full three-callback single-flight API:
+// 1) `produce` fills a temporarily non-discardable OS mapping (zero copy).
+// 2) `use_data` reads directly from that mapping across producer and waiters;
+//    when the last pinned reader drops, the mapping becomes OS-discardable.
+// 3) `alloc_buf` is called ONLY when the entry is already discardable, so
+//    callers can reuse buffers or avoid allocating on the produce/waiter path.
+let total = cache.get_or_try_insert_with_buf(
+    "archive.cab".to_string(),
+    |alloc| {
+        let mut buf = alloc.alloc(4096)?;
+        buf.fill(7);
+        Ok::<_, io::Error>(buf)
+    },
+    |data| Ok(data.iter().map(|&b| usize::from(b)).sum::<usize>()),
+    |needed| {
+        scratch.resize(needed, 0);
+        Ok(scratch.as_mut_slice())
+    },
+).unwrap();
+assert_eq!(total, 4096 * 7);
+```
+
+Simpler helpers are layered directly over `get_or_try_insert_with_buf` on both
+sibling traits (`SyncCache` / `blocking::Cache` and `AsyncCache` /
+`asynchronous::Cache`):
+
+* `get_or_try_insert` and `get_or_insert` — 2 callbacks (`produce`, `use_data`)
+  with a default `Vec<u8>` copy buffer on already-discardable hits.
+* `get_or_try_fetch_with_buf`, `get_or_try_fetch`, and `get_or_fetch` — return
+  a `Send + Sync` `CachedSlice` handle directly (for example to hand straight
+  to `tokio::task::spawn_blocking` with zero extra copies).
+* Direct `get`, `get_into`, `get_range`, `get_range_into`, `insert`,
+  `insert_pinned`, and `try_insert_with`.
+
+Concrete caches (`concurrent::HashCache`, `concurrent::BTreeCache`, and
+optional `concurrent::DashCache` enabled via `--features dashmap`) implement
+both `SyncCache` and `AsyncCache` on the same instance, and provide zero-cost
+`.blocking()` and `.asynchronous()` views for mixed sync+async pipelines. See
+[examples/recursive_archive.rs](examples/recursive_archive.rs) for a complete
+mixed async-download + sync-unpack nested archive example, and
+[examples/bisync2/main.rs](examples/bisync2/main.rs),
+[examples/maybe_async/main.rs](examples/maybe_async/main.rs),
+[examples/maybe_async_cfg2.rs](examples/maybe_async_cfg2.rs), or
+[examples/async_generic.rs](examples/async_generic.rs) for writing shared
+sync/async code with `bisync2`, `maybe-async`, `maybe-async-cfg2`, and
+`async-generic`.
+
 ## Oversubscribing RAM (256 GiB stress test)
 
 Inserting more data than physical RAM and swap combined **works safely on
@@ -200,7 +282,7 @@ the full measurements. For workloads with unbounded distinct keys, prefer
 
 ## Supported platforms
 
-`mad-cache` 0.1.1 supports the following backends:
+`mad-cache` 0.1.2 supports the following backends:
 * **Linux / Android:** `linux::madvise` (`MADV_FREE`), tested directly.
 * **macOS:** both `macos::madvise` (`MADV_FREE_REUSABLE`, default) and
   `macos::mach` (`mach_vm_purgable_control`, opt-in via `--features
@@ -224,12 +306,14 @@ cargo test
 
 ## Documentation
 
-* [CHANGELOG.md](CHANGELOG.md): release notes, including what's new in 0.1.1.
+* [CHANGELOG.md](CHANGELOG.md): release notes, including what's new in 0.1.2.
 * [AGENTS.md](AGENTS.md): guide for contributors, both humans and AI agents.
 * [docs/ideas.md](docs/ideas.md): design decisions, open questions, and ideas.
 * [docs/plan.md](docs/plan.md): ordered development plan.
 * [docs/research/eviction.md](docs/research/eviction.md): eviction strategy
   analysis.
+* [docs/research/concurrent.md](docs/research/concurrent.md): concurrent
+  sync/async cache design and lock hierarchy.
 * [docs/research/macos-backends.md](docs/research/macos-backends.md): macOS
   50-round `madvise` vs Mach benchmark results.
 * [docs/research/windows-backends.md](docs/research/windows-backends.md):

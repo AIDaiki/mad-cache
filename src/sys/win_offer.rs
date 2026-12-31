@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Igor Pavlychev
+// Copyright (C) 2026 The Android Open Source Project
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -68,6 +68,150 @@ unsafe extern "system" {
 /// `OfferVirtualMemory` / `ReclaimVirtualMemory` into an `io::Error`.
 fn win32_error(code: u32) -> io::Error {
     io::Error::from_raw_os_error(code as i32)
+}
+
+/// Committed `PAGE_READWRITE` Windows allocation that has not yet been offered
+/// via `OfferVirtualMemory`, safe to borrow as `&[u8]` / `&mut [u8]`.
+pub(crate) struct Pinned {
+    /// Base pointer of the `VirtualAlloc` region, or dangling when
+    /// `mapped_len == 0`.
+    ptr: NonNull<u8>,
+    /// Logical length of the slice.
+    len: usize,
+    /// Page-rounded committed length in bytes (or `0`).
+    mapped_len: usize,
+    /// Runtime OS page size in bytes.
+    page_size: usize,
+}
+
+// SAFETY: `Pinned` uniquely owns its `VirtualAlloc` allocation and
+// `VirtualFree(MEM_RELEASE)` may be invoked from any thread in the process.
+#[allow(unsafe_code)]
+unsafe impl Send for Pinned {}
+
+// SAFETY: Shared references only read immutable metadata and committed
+// non-offered pages; mutation requires `&mut self`, and offering the pages
+// consumes `self` by value.
+#[allow(unsafe_code)]
+unsafe impl Sync for Pinned {}
+
+impl fmt::Debug for Pinned {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WinOfferPinned")
+            .field("len", &self.len)
+            .field("mapped_len", &self.mapped_len)
+            .field("page_size", &self.page_size)
+            .finish()
+    }
+}
+
+impl Pinned {
+    /// Allocates fresh zero-initialized committed pages of `len` bytes.
+    pub(crate) fn new(len: usize) -> io::Result<Self> {
+        let page_size = runtime_page_size()?;
+        let mapped_len = Discardable::mapped_len_for(len)?;
+        if mapped_len == 0 {
+            return Ok(Self {
+                ptr: NonNull::dangling(),
+                len: 0,
+                mapped_len: 0,
+                page_size,
+            });
+        }
+        Ok(Self {
+            ptr: os_alloc(mapped_len)?,
+            len,
+            mapped_len,
+            page_size,
+        })
+    }
+
+    /// Allocates committed pages initialized from `data`.
+    pub(crate) fn from_slice(data: &[u8]) -> io::Result<Self> {
+        let mut pinned = Self::new(data.len())?;
+        pinned.as_mut_slice().copy_from_slice(data);
+        Ok(pinned)
+    }
+
+    /// Returns the logical byte length of the slice.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns the OS-mapped byte length of the `VirtualAlloc` commitment.
+    pub(crate) fn mapped_len(&self) -> usize {
+        self.mapped_len
+    }
+
+    /// Borrows the non-offered allocation as an immutable byte slice.
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        if self.len == 0 {
+            return &[];
+        }
+        // SAFETY: `self` owns a live, zero-filled, non-offered `PAGE_READWRITE`
+        // allocation with `self.len <= self.mapped_len <= isize::MAX`.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::slice::from_raw_parts(self.ptr.as_ptr(), self.len)
+        }
+    }
+
+    /// Borrows the non-offered allocation as a mutable byte slice.
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.len == 0 {
+            return &mut [];
+        }
+        // SAFETY: `self` exclusively owns a live, zero-filled, non-offered
+        // `PAGE_READWRITE` allocation with `self.len <= self.mapped_len <=
+        // isize::MAX`.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len)
+        }
+    }
+
+    /// Offers the allocation to Windows via `OfferVirtualMemory`.
+    pub(crate) fn into_discardable(mut self) -> io::Result<Discardable> {
+        let ptr = self.ptr;
+        let len = self.len;
+        let mapped_len = self.mapped_len;
+        let page_size = self.page_size;
+        // Transfer ownership before `OfferVirtualMemory` so `Discardable`'s
+        // `Drop` frees the mapping on error and `Pinned::drop` is a no-op.
+        self.mapped_len = 0;
+        let buf = Discardable {
+            ptr,
+            len,
+            mapped_len,
+            page_size,
+            discarded: false,
+        };
+        if mapped_len != 0 {
+            // SAFETY: `buf.ptr` is page-aligned and valid for `buf.mapped_len`
+            // bytes (a multiple of `page_size`) of committed `PAGE_READWRITE`
+            // memory owned by `buf`.
+            #[allow(unsafe_code)]
+            let rc = unsafe {
+                OfferVirtualMemory(
+                    buf.ptr.as_ptr().cast(),
+                    buf.mapped_len,
+                    VM_OFFER_PRIORITY_NORMAL,
+                )
+            };
+            if rc != ERROR_SUCCESS {
+                return Err(win32_error(rc));
+            }
+        }
+        Ok(buf)
+    }
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        if self.mapped_len != 0 {
+            os_free(self.ptr, self.mapped_len);
+        }
+    }
 }
 
 /// Windows `OfferVirtualMemory` / `ReclaimVirtualMemory` discardable byte
@@ -145,54 +289,9 @@ impl Discardable {
         len: usize,
         init: impl FnOnce(&mut [u8]) -> io::Result<()>,
     ) -> io::Result<Self> {
-        let page_size = runtime_page_size()?;
-        let mapped_len = Self::mapped_len_for(len)?;
-        if mapped_len == 0 {
-            init(&mut [])?;
-            return Ok(Self {
-                ptr: NonNull::dangling(),
-                len: 0,
-                mapped_len: 0,
-                page_size,
-                discarded: false,
-            });
-        }
-
-        let ptr = os_alloc(mapped_len)?;
-
-        // Own the mapping before calling user code so errors and unwinding
-        // both run `Drop`.
-        let buf = Self {
-            ptr,
-            len,
-            mapped_len,
-            page_size,
-            discarded: false,
-        };
-
-        // SAFETY: `buf` exclusively owns a zero-filled `PAGE_READWRITE`
-        // allocation, not yet offered. `len <= mapped_len <= isize::MAX`.
-        // The mutable borrow ends before `OfferVirtualMemory` below.
-        #[allow(unsafe_code)]
-        let dst = unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), len) };
-        init(dst)?;
-
-        // SAFETY: `buf.ptr` is page-aligned and valid for `buf.mapped_len`
-        // bytes (a multiple of `page_size`) of committed `PAGE_READWRITE`
-        // memory owned by `buf`.
-        #[allow(unsafe_code)]
-        let rc = unsafe {
-            OfferVirtualMemory(
-                buf.ptr.as_ptr().cast(),
-                buf.mapped_len,
-                VM_OFFER_PRIORITY_NORMAL,
-            )
-        };
-        if rc != ERROR_SUCCESS {
-            return Err(win32_error(rc));
-        }
-
-        Ok(buf)
+        let mut pinned = Pinned::new(len)?;
+        init(pinned.as_mut_slice())?;
+        pinned.into_discardable()
     }
 
     /// Returns the logical byte length of the stored slice.

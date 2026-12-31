@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.1.2
+
+* Added the `#![forbid(unsafe_code)]` `concurrent` module with unified
+  sync+async `concurrent::HashCache` and `concurrent::BTreeCache` (zero extra
+  dependencies) and optional sharded `concurrent::DashCache` behind the
+  `dashmap` Cargo feature.
+* Added a three-callback single-flight protocol
+  (`get_or_try_insert_with_buf`) with `PinnedBuf` / `Allocator`, `CachedSlice`,
+  and `AccessError`: metadata locks are never held across callbacks, copies,
+  OS mapping calls, or waits, allowing recursive cache lookups without
+  deadlocking while waiters share temporarily non-discardable OS mappings
+  until the last consumer seals them into discardable memory.
+* Added simpler convenience helpers layered over the three-callback core
+  (`get_or_try_insert`, `get_or_insert`, `get_or_try_fetch_with_buf`,
+  `get_or_try_fetch`, and `get_or_fetch`) plus direct non-producing reads and
+  writes.
+* Added mirror sibling traits `concurrent::SyncCache` (`blocking::Cache`) and
+  `concurrent::AsyncCache` (`asynchronous::Cache`) with `.blocking()` and
+  `.asynchronous()` zero-cost views, along with runnable examples for mixed
+  sync+async recursive archives (`recursive_archive`) and shared sync/async
+  code using `bisync2`, `maybe-async`, `maybe-async-cfg2`, and `async-generic`.
+* Kept minimum supported Rust version at 1.88 (edition 2024) with zero new
+  dependencies in default builds.
+
 ## 0.1.1
 
 * `HashCache` and `BTreeCache` now support `insert_with` and
