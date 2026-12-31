@@ -131,9 +131,11 @@ documented in [ideas.md](ideas.md).
   the inherent methods (D23). Done: "Borrow the key in the insert methods of
   concurrent caches"
   (Ibad7a84f4b27d18935b3b9a676e00f6534c5dbec9b0d81a350fd3e060cfb7b5d).
-- [ ] **4.4.** Borrow the key (`&Q`) in `insert`, `insert_with`, and
+- [x] **4.4.** Borrow the key (`&Q`) in `insert`, `insert_with`, and
   `try_insert_with` of `HashCache` and `BTreeCache`, storing the old key
-  again when an entry is replaced (D23).
+  again when an entry is replaced (D23). Done: "Borrow the key in the insert
+  methods of HashCache and BTreeCache"
+  (Ic7b5f08c334e374a323c0198b53931fe046a4f30d6cc7a767bb89da1922a7314).
 - [ ] **4.5.** Borrow the key (`&Q`) in `insert`, `insert_with`, and
   `try_insert_with` of the `typed` caches (D23).
 - [ ] **4.6.** Release the breaking changes as `0.2.0`: crate version,

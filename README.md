@@ -11,7 +11,8 @@ automatically under memory pressure.
 ## Features
 
 * **`HashCache` and `BTreeCache`.** Generic keys (`Eq + Hash` or `Ord`),
-  supporting borrowed lookups (`Borrow<Q>`). Values are `u8` slices (0-byte and
+  borrowed by every method (`Borrow<Q>`), so a `String`-keyed cache takes a
+  `&str` for inserts and lookups alike. Values are `u8` slices (0-byte and
   1-byte slices work cleanly without panicking; deciding whether a slice
   warrants `mmap`/`madvise` belongs to the caller).
 * **In-place insertion.** `insert_with` lets you construct a value directly in
@@ -78,8 +79,10 @@ automatically under memory pressure.
 ```rust
 use mad_cache::{BTreeCache, HashCache, Limits, Policy};
 
-let mut cache = HashCache::new(Policy::Sieve(Limits::both(64 * 1024 * 1024, 1024)));
-cache.insert("chunk-0".to_string(), &[42u8; 8192]).unwrap();
+let policy = Policy::Sieve(Limits::both(64 * 1024 * 1024, 1024));
+let mut cache = HashCache::<String>::new(policy);
+// Keys are borrowed: the cache makes its own `String` from the `&str`.
+cache.insert("chunk-0", &[42u8; 8192]).unwrap();
 
 let mut buf = [0u8; 64];
 if cache.get_range_into("chunk-0", 4096, &mut buf).unwrap() {
@@ -87,7 +90,7 @@ if cache.get_range_into("chunk-0", 4096, &mut buf).unwrap() {
 }
 
 let mut ordered = BTreeCache::new(Policy::NoEviction);
-ordered.insert(1u64, b"hello").unwrap();
+ordered.insert(&1u64, b"hello").unwrap();
 assert_eq!(ordered.get(&1).as_deref(), Some(b"hello".as_slice()));
 ```
 
@@ -97,7 +100,7 @@ assert_eq!(ordered.get(&1).as_deref(), Some(b"hello".as_slice()));
 use mad_cache::{HashCache, Policy};
 use std::io::Read;
 
-let mut cache = HashCache::new(Policy::NoEviction);
+let mut cache = HashCache::<String>::new(Policy::NoEviction);
 cache
     .insert_with("block", 4096, |dst| {
         for (i, byte) in dst.iter_mut().enumerate() {
@@ -122,6 +125,11 @@ new value exceeds policy limits, the cache returns `Ok(false)` without
 calling the initializer or evicting other keys. Otherwise, any necessary
 victims are evicted before allocation. An initializer error releases the
 mapping without installing partial data or restoring removed entries.
+
+All three methods borrow the key, like the lookups. The cache stores
+`key.to_owned()` with a new entry and keeps the key it already holds when it
+replaces one, so pass `&key`, or a `&str` for a `String` key. A cache keyed
+by `&'static str` takes `&"name"`.
 
 ### Typed values and slice-tailed structs
 

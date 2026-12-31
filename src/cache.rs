@@ -136,8 +136,10 @@ fn drop_entry<K, B: Backend>(entry: Entry<B>, evictor: &mut Evictor<K>, stats: &
 /// ```
 /// use mad_cache::{HashCache, Limits, Policy};
 ///
-/// let mut cache = HashCache::new(Policy::Sieve(Limits::entries(64)));
-/// cache.insert("greeting".to_string(), b"hello world").unwrap();
+/// let policy = Policy::Sieve(Limits::entries(64));
+/// let mut cache = HashCache::<String>::new(policy);
+/// // Keys are borrowed: the cache makes its own `String` from the `&str`.
+/// cache.insert("greeting", b"hello world").unwrap();
 ///
 /// // Full-slice read via borrowed `&str` key:
 /// assert_eq!(cache.get("greeting").as_deref(), Some(b"hello world".as_slice()));
@@ -148,7 +150,7 @@ fn drop_entry<K, B: Backend>(entry: Entry<B>, evictor: &mut Evictor<K>, stats: &
 /// assert_eq!(&buf, b"world");
 ///
 /// // Generate the bytes directly in the cache's mapping.
-/// cache.insert_with("block".to_string(), 4096, |dst| dst.fill(7)).unwrap();
+/// cache.insert_with("block", 4096, |dst| dst.fill(7)).unwrap();
 /// assert_eq!(cache.get_range("block", 0..3), Ok(Some(vec![7; 3])));
 /// ```
 ///
@@ -156,9 +158,9 @@ fn drop_entry<K, B: Backend>(entry: Entry<B>, evictor: &mut Evictor<K>, stats: &
 ///
 /// ```compile_fail,E0521
 /// use mad_cache::{HashCache, Policy};
-/// let mut cache = HashCache::new(Policy::NoEviction);
+/// let mut cache = HashCache::<u32>::new(Policy::NoEviction);
 /// let mut saved = None;
-/// cache.insert_with(1, 16, |dst| saved = Some(dst)).unwrap();
+/// cache.insert_with(&1, 16, |dst| saved = Some(dst)).unwrap();
 /// ```
 pub struct HashCache<K, S = RandomState, B = DefaultBackend> {
     map: HashMap<K, Entry<B>, S>,
@@ -280,6 +282,9 @@ where
 
     /// Inserts `data` under `key`, replacing any existing entry for `key`.
     ///
+    /// The key is borrowed. The cache stores `key.to_owned()` with a new
+    /// entry and keeps the key it already holds when it replaces an entry.
+    ///
     /// Returns:
     /// * `Ok(true)` if `data` was stored in the cache;
     /// * `Ok(false)` if `data` exceeds the configured policy limits (any
@@ -289,9 +294,10 @@ where
     ///   previous entry for `key` is removed and the cache remains consistent).
     ///
     /// Empty (`0`-byte) and single-byte slices are supported without panicking.
-    pub fn insert(&mut self, key: K, data: &[u8]) -> io::Result<bool>
+    pub fn insert<Q>(&mut self, key: &Q, data: &[u8]) -> io::Result<bool>
     where
-        K: Clone,
+        K: Borrow<Q> + Clone,
+        Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
     {
         self.insert_using(key, data.len(), || B::new(data))
     }
@@ -303,18 +309,20 @@ where
     /// writable memory until `init` returns. Only then can the OS reclaim
     /// them. Bytes left unwritten remain zero.
     ///
-    /// Returns `Ok(true)` on insertion. As with [`Self::insert`], the old
-    /// entry is removed first. If the value cannot fit, returns `Ok(false)`
-    /// without calling `init` or evicting other keys. Allocation or OS errors
-    /// return `Err`. For a fallible initializer, use [`Self::try_insert_with`].
-    pub fn insert_with(
+    /// Returns `Ok(true)` on insertion. As with [`Self::insert`], the key is
+    /// borrowed and the old entry is removed first. If the value cannot fit,
+    /// returns `Ok(false)` without calling `init` or evicting other keys.
+    /// Allocation or OS errors return `Err`. For a fallible initializer, use
+    /// [`Self::try_insert_with`].
+    pub fn insert_with<Q>(
         &mut self,
-        key: K,
+        key: &Q,
         len: usize,
         init: impl FnOnce(&mut [u8]),
     ) -> io::Result<bool>
     where
-        K: Clone,
+        K: Borrow<Q> + Clone,
+        Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
     {
         self.try_insert_with(key, len, |dst| {
             init(dst);
@@ -328,33 +336,37 @@ where
     /// installed. The mapping is also released if `init` unwinds. As with
     /// [`Self::insert`], replacement and any necessary evictions happen
     /// before allocation and are not rolled back on failure.
-    pub fn try_insert_with(
+    pub fn try_insert_with<Q>(
         &mut self,
-        key: K,
+        key: &Q,
         len: usize,
         init: impl FnOnce(&mut [u8]) -> io::Result<()>,
     ) -> io::Result<bool>
     where
-        K: Clone,
+        K: Borrow<Q> + Clone,
+        Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
     {
         self.insert_using(key, len, || B::new_with(len, init))
     }
 
-    fn insert_using(
+    fn insert_using<Q>(
         &mut self,
-        key: K,
+        key: &Q,
         len: usize,
         build: impl FnOnce() -> io::Result<B>,
     ) -> io::Result<bool>
     where
-        K: Clone,
+        K: Borrow<Q> + Clone,
+        Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
     {
         // Always remove an existing entry first so stale bytes are never left
         // behind if the new slice is oversized or allocation fails, and so its
-        // mapping is freed before allocating the replacement.
-        if let Some(old) = self.map.remove(&key) {
+        // mapping is freed before allocating the replacement. Keep its key:
+        // a replacement stores it again, so only a new entry needs `to_owned`.
+        let old_key = self.map.remove_entry(key).map(|(old_key, old)| {
             drop_entry(old, &mut self.evictor, &mut self.stats);
-        }
+            old_key
+        });
 
         let mapped_len = B::mapped_len_for(len)?;
         let cost = entry_cost(mapped_len);
@@ -368,13 +380,15 @@ where
             let Some(victim_key) = self.evictor.evict_one() else {
                 break;
             };
-            if let Some(victim) = self.map.remove(&victim_key) {
+            // `K: Borrow<Q>` is in scope, so say that this lookup is by `K`.
+            if let Some(victim) = self.map.remove::<K>(&victim_key) {
                 self.stats.sub(&victim.data);
                 drop(victim.data);
             }
         }
 
         let stored = build()?;
+        let key = old_key.unwrap_or_else(|| key.to_owned());
         let handle = self.evictor.on_insert_with(cost, || key.clone())?;
         self.stats.add(&stored);
         self.map.insert(
@@ -581,13 +595,13 @@ where
 /// use mad_cache::{BTreeCache, Limits, Policy};
 ///
 /// let mut cache = BTreeCache::new(Policy::Lru(Limits::entries(32)));
-/// cache.insert(1u64, b"abcdef").unwrap();
+/// cache.insert(&1u64, b"abcdef").unwrap();
 /// assert_eq!(cache.get_range(&1, 2..5), Ok(Some(b"cde".to_vec())));
 ///
 /// // Read into the mapping directly, without a temporary buffer.
 /// use std::io::Read;
 /// let mut input = b"xyz".as_slice();
-/// cache.try_insert_with(2, 3, |dst| input.read_exact(dst)).unwrap();
+/// cache.try_insert_with(&2, 3, |dst| input.read_exact(dst)).unwrap();
 /// assert_eq!(cache.get(&2).as_deref(), Some(b"xyz".as_slice()));
 /// ```
 pub struct BTreeCache<K, B = DefaultBackend> {
@@ -681,6 +695,9 @@ impl<K: Ord, B: Backend> BTreeCache<K, B> {
 
     /// Inserts `data` under `key`, replacing any existing entry for `key`.
     ///
+    /// The key is borrowed. The cache stores `key.to_owned()` with a new
+    /// entry and keeps the key it already holds when it replaces an entry.
+    ///
     /// Returns:
     /// * `Ok(true)` if `data` was stored in the cache;
     /// * `Ok(false)` if `data` exceeds the configured policy limits (any
@@ -690,9 +707,10 @@ impl<K: Ord, B: Backend> BTreeCache<K, B> {
     ///   previous entry for `key` is removed and the cache remains consistent).
     ///
     /// Empty (`0`-byte) and single-byte slices are supported without panicking.
-    pub fn insert(&mut self, key: K, data: &[u8]) -> io::Result<bool>
+    pub fn insert<Q>(&mut self, key: &Q, data: &[u8]) -> io::Result<bool>
     where
-        K: Clone,
+        K: Borrow<Q> + Clone,
+        Q: Ord + ToOwned<Owned = K> + ?Sized,
     {
         self.insert_using(key, data.len(), || B::new(data))
     }
@@ -704,18 +722,20 @@ impl<K: Ord, B: Backend> BTreeCache<K, B> {
     /// writable memory until `init` returns. Only then can the OS reclaim
     /// them. Bytes left unwritten remain zero.
     ///
-    /// Returns `Ok(true)` on insertion. As with [`Self::insert`], the old
-    /// entry is removed first. If the value cannot fit, returns `Ok(false)`
-    /// without calling `init` or evicting other keys. Allocation or OS errors
-    /// return `Err`. For a fallible initializer, use [`Self::try_insert_with`].
-    pub fn insert_with(
+    /// Returns `Ok(true)` on insertion. As with [`Self::insert`], the key is
+    /// borrowed and the old entry is removed first. If the value cannot fit,
+    /// returns `Ok(false)` without calling `init` or evicting other keys.
+    /// Allocation or OS errors return `Err`. For a fallible initializer, use
+    /// [`Self::try_insert_with`].
+    pub fn insert_with<Q>(
         &mut self,
-        key: K,
+        key: &Q,
         len: usize,
         init: impl FnOnce(&mut [u8]),
     ) -> io::Result<bool>
     where
-        K: Clone,
+        K: Borrow<Q> + Clone,
+        Q: Ord + ToOwned<Owned = K> + ?Sized,
     {
         self.try_insert_with(key, len, |dst| {
             init(dst);
@@ -729,30 +749,37 @@ impl<K: Ord, B: Backend> BTreeCache<K, B> {
     /// installed. The mapping is also released if `init` unwinds. As with
     /// [`Self::insert`], replacement and any necessary evictions happen
     /// before allocation and are not rolled back on failure.
-    pub fn try_insert_with(
+    pub fn try_insert_with<Q>(
         &mut self,
-        key: K,
+        key: &Q,
         len: usize,
         init: impl FnOnce(&mut [u8]) -> io::Result<()>,
     ) -> io::Result<bool>
     where
-        K: Clone,
+        K: Borrow<Q> + Clone,
+        Q: Ord + ToOwned<Owned = K> + ?Sized,
     {
         self.insert_using(key, len, || B::new_with(len, init))
     }
 
-    fn insert_using(
+    fn insert_using<Q>(
         &mut self,
-        key: K,
+        key: &Q,
         len: usize,
         build: impl FnOnce() -> io::Result<B>,
     ) -> io::Result<bool>
     where
-        K: Clone,
+        K: Borrow<Q> + Clone,
+        Q: Ord + ToOwned<Owned = K> + ?Sized,
     {
-        if let Some(old) = self.map.remove(&key) {
+        // Always remove an existing entry first so stale bytes are never left
+        // behind if the new slice is oversized or allocation fails, and so its
+        // mapping is freed before allocating the replacement. Keep its key:
+        // a replacement stores it again, so only a new entry needs `to_owned`.
+        let old_key = self.map.remove_entry(key).map(|(old_key, old)| {
             drop_entry(old, &mut self.evictor, &mut self.stats);
-        }
+            old_key
+        });
 
         let mapped_len = B::mapped_len_for(len)?;
         let cost = entry_cost(mapped_len);
@@ -764,13 +791,15 @@ impl<K: Ord, B: Backend> BTreeCache<K, B> {
             let Some(victim_key) = self.evictor.evict_one() else {
                 break;
             };
-            if let Some(victim) = self.map.remove(&victim_key) {
+            // `K: Borrow<Q>` is in scope, so say that this lookup is by `K`.
+            if let Some(victim) = self.map.remove::<K>(&victim_key) {
                 self.stats.sub(&victim.data);
                 drop(victim.data);
             }
         }
 
         let stored = build()?;
+        let key = old_key.unwrap_or_else(|| key.to_owned());
         let handle = self.evictor.on_insert_with(cost, || key.clone())?;
         self.stats.add(&stored);
         self.map.insert(
@@ -969,7 +998,7 @@ mod tests {
         let mut h: HashCache<_, RandomState, B> =
             HashCache::new(Policy::Lru(Limits::bytes(2 * ps)));
         let mut called = false;
-        let stored = h.insert_with(1, 0, |dst| {
+        let stored = h.insert_with(&1, 0, |dst| {
             assert!(dst.is_empty());
             called = true;
         });
@@ -979,7 +1008,7 @@ mod tests {
 
         // An accepted replacement receives exactly the requested size,
         // never the alignment padding. Untouched bytes stay zero.
-        let stored = h.insert_with(1, ps + 1, |dst| {
+        let stored = h.insert_with(&1, ps + 1, |dst| {
             assert_eq!(dst.len(), ps + 1);
             assert!(dst.iter().all(|&b| b == 0));
             dst[0] = 3;
@@ -994,12 +1023,12 @@ mod tests {
         h.check_invariants();
 
         // Reject before calling user code. Only the old value is removed.
-        assert!(h.insert(1, b"old").unwrap());
-        assert!(h.insert(2, b"keep").unwrap());
-        let rejected = h.insert_with(1, 2 * ps + 1, |_| panic!("oversized"));
+        assert!(h.insert(&1, b"old").unwrap());
+        assert!(h.insert(&2, b"keep").unwrap());
+        let rejected = h.insert_with(&1, 2 * ps + 1, |_| panic!("oversized"));
         assert!(!rejected.unwrap());
         assert!(!h.contains_key(&1));
-        let overflow = h.insert_with(3, usize::MAX, |_| panic!("invalid length"));
+        let overflow = h.insert_with(&3, usize::MAX, |_| panic!("invalid length"));
         assert_eq!(overflow.unwrap_err().kind(), io::ErrorKind::InvalidInput);
         assert_eq!(h.get(&2).as_deref(), Some(b"keep".as_slice()));
         h.check_invariants();
@@ -1007,9 +1036,9 @@ mod tests {
         // An initializer error cannot leave stale or partially written data.
         // Victims are evicted before the new allocation and stay evicted.
         let mut b: BTreeCache<_, B> = BTreeCache::new(Policy::Sieve(Limits::bytes(2 * ps)));
-        assert!(b.insert(1, b"old").unwrap());
-        assert!(b.insert(2, b"victim").unwrap());
-        let failed = b.try_insert_with(1, ps + 1, |dst| {
+        assert!(b.insert(&1, b"old").unwrap());
+        assert!(b.insert(&2, b"victim").unwrap());
+        let failed = b.try_insert_with(&1, ps + 1, |dst| {
             dst[0] = 42;
             Err(io::ErrorKind::UnexpectedEof.into())
         });
@@ -1018,14 +1047,14 @@ mod tests {
         assert_eq!((b.logical_bytes(), b.mapped_bytes()), (0, 0));
         b.check_invariants();
 
-        let stored = b.try_insert_with(1, 1, |dst| {
+        let stored = b.try_insert_with(&1, 1, |dst| {
             dst[0] = 9;
             Ok(())
         });
         assert!(stored.unwrap());
         assert_eq!(b.get(&1), Some(vec![9]));
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            b.insert_with(1, 1, |dst| {
+            b.insert_with(&1, 1, |dst| {
                 dst[0] = 7;
                 panic!("abandon initialization");
             })
@@ -1033,7 +1062,7 @@ mod tests {
         assert!(panic.is_err());
         assert!(b.is_empty());
         b.check_invariants();
-        assert!(b.insert_with(1, 1, |dst| dst[0] = 5).unwrap());
+        assert!(b.insert_with(&1, 1, |dst| dst[0] = 5).unwrap());
         assert_eq!(b.get(&1), Some(vec![5]));
         b.check_invariants();
     }
@@ -1048,9 +1077,9 @@ mod tests {
         {
             let mut cache: HashCache<String, RandomState, B> = HashCache::new(Policy::NoEviction);
             assert!(cache.is_empty());
-            assert!(cache.insert("empty".to_string(), &[]).unwrap());
-            assert!(cache.insert("one".to_string(), &[0x7f]).unwrap());
-            assert!(cache.insert("one_zero".to_string(), &[0u8]).unwrap());
+            assert!(cache.insert("empty", &[]).unwrap());
+            assert!(cache.insert("one", &[0x7f]).unwrap());
+            assert!(cache.insert("one_zero", &[0u8]).unwrap());
             assert_eq!(cache.len(), 3);
             assert_eq!(cache.logical_bytes(), 2);
             assert_eq!(cache.slice_len("empty"), Some(0));
@@ -1085,17 +1114,17 @@ mod tests {
             let mut cache: HashCache<u32, RandomState, B> =
                 HashCache::new(Policy::Lru(Limits::bytes(ps * 2)));
 
-            assert!(cache.insert(1, &vec![0x11; ps]).unwrap());
-            assert!(cache.insert(2, &vec![0x22; ps]).unwrap());
+            assert!(cache.insert(&1, &vec![0x11; ps]).unwrap());
+            assert!(cache.insert(&2, &vec![0x22; ps]).unwrap());
             assert_eq!(cache.len(), 2);
 
-            assert!(cache.insert(1, &vec![0x33; ps * 2]).unwrap());
+            assert!(cache.insert(&1, &vec![0x33; ps * 2]).unwrap());
             assert_eq!(cache.len(), 1);
             assert!(!cache.contains_key(&2));
             assert_eq!(cache.get(&1).unwrap(), vec![0x33; ps * 2]);
             cache.check_invariants();
 
-            assert!(!cache.insert(1, &vec![0x44; ps * 3]).unwrap());
+            assert!(!cache.insert(&1, &vec![0x44; ps * 3]).unwrap());
             assert!(!cache.contains_key(&1));
             assert!(cache.is_empty());
             assert_eq!(cache.logical_bytes(), 0);
@@ -1107,8 +1136,8 @@ mod tests {
         {
             let ps = B::mapped_len_for(1).unwrap();
             let mut cache: BTreeCache<u32, B> = BTreeCache::new(Policy::Sieve(Limits::bytes(ps)));
-            assert!(cache.insert(1, &[1u8; 16]).unwrap());
-            assert!(!cache.insert(2, &vec![2u8; ps + 1]).unwrap());
+            assert!(cache.insert(&1, &[1u8; 16]).unwrap());
+            assert!(!cache.insert(&2, &vec![2u8; ps + 1]).unwrap());
             assert!(cache.contains_key(&1));
             assert_eq!(cache.get(&1).as_deref(), Some(&[1u8; 16][..]));
             cache.check_invariants();
@@ -1121,7 +1150,7 @@ mod tests {
                     Policy::Sieve(Limits::entries(4)),
                     BuildHasherDefault::<DefaultHasher>::default(),
                 );
-            cache.insert("k", b"payload-data").unwrap();
+            cache.insert(&"k", b"payload-data").unwrap();
 
             let mut buf = Vec::with_capacity(64);
             assert!(cache.get_into("k", &mut buf));
@@ -1149,8 +1178,8 @@ mod tests {
 
             for k in 0..3u32 {
                 let data = vec![(k + 1) as u8; 32];
-                h.insert(k, &data).unwrap();
-                b.insert(k, &data).unwrap();
+                h.insert(&k, &data).unwrap();
+                b.insert(&k, &data).unwrap();
             }
             assert!(h.get(&0).is_some());
             assert!(b.get(&0).is_some());
@@ -1162,15 +1191,15 @@ mod tests {
             assert_eq!(h.len(), 2);
             assert_eq!(b.len(), 2);
 
-            h.insert(3, &[4u8; 32]).unwrap();
-            b.insert(3, &[4u8; 32]).unwrap();
+            h.insert(&3, &[4u8; 32]).unwrap();
+            b.insert(&3, &[4u8; 32]).unwrap();
             assert_eq!(h.len(), 3);
             assert_eq!(b.len(), 3);
             assert!(h.contains_key(&0) && h.contains_key(&1) && h.contains_key(&3));
             assert!(b.contains_key(&0) && b.contains_key(&1) && b.contains_key(&3));
 
-            h.insert(4, &[5u8; 32]).unwrap();
-            b.insert(4, &[5u8; 32]).unwrap();
+            h.insert(&4, &[5u8; 32]).unwrap();
+            b.insert(&4, &[5u8; 32]).unwrap();
             assert!(h.contains_key(&0));
             assert!(!h.contains_key(&1));
             assert!(b.contains_key(&0));
@@ -1185,7 +1214,7 @@ mod tests {
             let mut cache: HashCache<u32, RandomState, B> =
                 HashCache::new(Policy::Lru(Limits::bytes(384)));
             for k in 0..10u32 {
-                assert!(cache.insert(k, &[]).unwrap());
+                assert!(cache.insert(&k, &[]).unwrap());
             }
             assert_eq!(cache.len(), 3);
             assert_eq!(cache.logical_bytes(), 0);
@@ -1200,7 +1229,7 @@ mod tests {
             struct OrdKey(u32);
 
             let mut cache: BTreeCache<OrdKey, B> = BTreeCache::new(Policy::NoEviction);
-            cache.insert(OrdKey(1), b"abcd").unwrap();
+            cache.insert(&OrdKey(1), b"abcd").unwrap();
             let mut buf = [0u8; 4];
             assert!(cache.get_range_into(&OrdKey(1), 2, &mut buf).is_err());
             assert!(cache.get_range(&OrdKey(1), 0..5).is_err());
@@ -1218,10 +1247,10 @@ mod tests {
             assert!(format!("{h:?}").contains("HashCache"));
             assert!(format!("{b:?}").contains("BTreeCache"));
 
-            h.insert(1, &[1u8; 100]).unwrap();
-            h.insert(2, &[2u8; 200]).unwrap();
-            b.insert(1, &[1u8; 100]).unwrap();
-            b.insert(2, &[2u8; 200]).unwrap();
+            h.insert(&1, &[1u8; 100]).unwrap();
+            h.insert(&2, &[2u8; 200]).unwrap();
+            b.insert(&1, &[1u8; 100]).unwrap();
+            b.insert(&2, &[2u8; 200]).unwrap();
             assert_eq!(b.slice_len(&2), Some(200));
 
             let mut vec = Vec::new();
@@ -1293,7 +1322,7 @@ mod tests {
     #[test]
     fn madvise_all_zero_entry_survives_discard() {
         let mut cache: HashCache<&str, RandomState, Madvise> = HashCache::new(Policy::NoEviction);
-        assert!(cache.insert("one_zero", &[0u8]).unwrap());
+        assert!(cache.insert(&"one_zero", &[0u8]).unwrap());
         assert!(cache.force_discard("one_zero"));
         assert_eq!(cache.get("one_zero").as_deref(), Some(&[0u8][..]));
         cache.check_invariants();
@@ -1311,7 +1340,7 @@ mod tests {
         payload[ps * 2..].fill(0xcc);
 
         let mut cache: BTreeCache<OrdKey, Madvise> = BTreeCache::new(Policy::NoEviction);
-        assert!(cache.insert(OrdKey(7), &payload).unwrap());
+        assert!(cache.insert(&OrdKey(7), &payload).unwrap());
         assert_eq!(cache.mapped_bytes(), ps * 3);
 
         assert!(cache.force_discard_page(&OrdKey(7), 2));
@@ -1342,7 +1371,7 @@ mod tests {
 
         let mut cache: HashCache<&str, RandomState, Madvise> = HashCache::new(Policy::NoEviction);
         assert_eq!(cache.policy(), Policy::NoEviction);
-        assert!(cache.insert("blob", &payload).unwrap());
+        assert!(cache.insert(&"blob", &payload).unwrap());
         assert!(cache.force_discard_page("blob", 1));
 
         assert_eq!(cache.get_range("blob", 0..16), Ok(Some(vec![0x55; 16])));
@@ -1351,5 +1380,75 @@ mod tests {
         assert!(!cache.contains_key("blob"));
         assert_eq!(cache.slice_len("blob"), None);
         cache.check_invariants();
+    }
+
+    #[test]
+    fn inserts_borrow_the_key_and_keep_it_on_replacement() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Any borrowed form of the key will do, and it decides the key type.
+        let mut names = HashCache::<_, RandomState, DefaultBackend>::new(Policy::NoEviction);
+        assert!(names.insert("a", b"alpha").unwrap());
+        assert!(names.insert(&String::from("b"), b"beta").unwrap());
+        let stored = names.insert_with("c", 5, |dst| dst.copy_from_slice(b"gamma"));
+        assert!(stored.unwrap());
+        let stored = names.try_insert_with("d", 5, |dst| {
+            dst.copy_from_slice(b"delta");
+            Ok(())
+        });
+        assert!(stored.unwrap());
+        let _: &HashCache<String, RandomState, DefaultBackend> = &names;
+        assert_eq!(names.get("b").as_deref(), Some(b"beta".as_slice()));
+        assert_eq!(names.len(), 4);
+        names.check_invariants();
+
+        let policy = Policy::Lru(Limits::entries(4));
+        let mut blobs = BTreeCache::<Vec<u8>, DefaultBackend>::new(policy);
+        assert!(blobs.insert(b"a".as_slice(), b"alpha").unwrap());
+        assert!(blobs.insert_with(&b"b"[..], 1, |dst| dst[0] = 7).unwrap());
+        assert_eq!(blobs.get(b"b".as_slice()), Some(vec![7]));
+        blobs.check_invariants();
+
+        // Count the copies that the caches make of a key.
+        static CLONES: AtomicUsize = AtomicUsize::new(0);
+        #[derive(PartialEq, Eq, Hash, PartialOrd, Ord)]
+        struct CountedKey(u32);
+        impl Clone for CountedKey {
+            fn clone(&self) -> Self {
+                CLONES.fetch_add(1, Ordering::SeqCst);
+                Self(self.0)
+            }
+        }
+        let clones = || CLONES.swap(0, Ordering::SeqCst);
+        let key = CountedKey(1);
+
+        // Without an eviction list, the map holds the only copy of the key:
+        // one for a new entry and none for a replacement.
+        let mut h = HashCache::<CountedKey, RandomState, DefaultBackend>::new(Policy::NoEviction);
+        assert!(h.insert(&key, b"new").unwrap());
+        assert_eq!(clones(), 1);
+        assert!(h.insert(&key, b"replaced").unwrap());
+        assert!(h.insert_with(&key, 3, |dst| dst.fill(1)).unwrap());
+        assert_eq!(clones(), 0);
+        // A failed initializer has removed the entry, and copies no key.
+        let failed = h.try_insert_with(&key, 3, |_| Err(io::ErrorKind::UnexpectedEof.into()));
+        assert!(failed.is_err());
+        assert!(h.is_empty());
+        assert_eq!(clones(), 0);
+        h.check_invariants();
+
+        // An eviction list keeps a copy of its own for every insert.
+        let ps = <DefaultBackend as crate::sys::sealed::Storage>::mapped_len_for(1).unwrap();
+        let mut b = BTreeCache::<CountedKey, DefaultBackend>::new(Policy::Lru(Limits::bytes(ps)));
+        assert!(b.insert(&key, b"new").unwrap());
+        assert_eq!(clones(), 2);
+        assert!(b.insert(&key, b"replaced").unwrap());
+        assert_eq!(clones(), 1);
+        // An entry that does not fit is refused before any key is copied.
+        let refused = b.insert_with(&key, ps + 1, |_| unreachable!("oversized"));
+        assert!(!refused.unwrap());
+        assert!(b.is_empty());
+        assert_eq!(clones(), 0);
+        b.check_invariants();
     }
 }

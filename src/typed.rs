@@ -289,7 +289,7 @@ macro_rules! cache_api {
                     self.inner.remove(&key);
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
-                self.inner.insert(key, value.as_bytes())
+                self.inner.insert(&key, value.as_bytes())
             }
 
             /// Reads the whole value into a destination of exactly the same
@@ -331,7 +331,7 @@ macro_rules! cache_api {
             where
                 K: Clone,
             {
-                self.inner.try_insert_with(key, size_of::<V>(), |dst| initialize(dst, init))
+                self.inner.try_insert_with(&key, size_of::<V>(), |dst| initialize(dst, init))
             }
 
             /// Returns a verified value without heap allocation.
@@ -390,7 +390,7 @@ macro_rules! cache_api {
                     self.inner.remove(&key);
                     return Err(io::ErrorKind::InvalidInput.into());
                 };
-                self.inner.try_insert_with(key, len, |dst| initialize(dst, init))
+                self.inner.try_insert_with(&key, len, |dst| initialize(dst, init))
             }
 
             /// Returns the verified header and tail in one aligned allocation.

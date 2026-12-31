@@ -16,6 +16,12 @@
   `String`-keyed cache accepts `cache.insert("name", data)`. The cache stores
   its own copy of the key. The asynchronous `try_insert_with` requires
   `K: Sync` instead of `K: Send`.
+* **Breaking:** `insert`, `insert_with`, and `try_insert_with` of `HashCache`
+  and `BTreeCache` take the key as `&Q` with `K: Borrow<Q>` and
+  `Q: ToOwned<Owned = K>`, as the lookups take `&Q`. Pass `&key`, or a `&str`
+  for a `String` key. A cache keyed by `&'static str` takes `&"name"`. The
+  cache stores `key.to_owned()` with a new entry and keeps the key it already
+  holds when it replaces one.
 
 ## 0.1.2
 
