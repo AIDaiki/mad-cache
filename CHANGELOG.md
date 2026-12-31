@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
+
+Every method that takes a key now borrows it. A cache never takes a key away
+from its caller, and it makes its own copy of the key when it stores an entry.
+To upgrade from 0.1, pass `&key` where you passed `key`. One case compiles
+unchanged with a different meaning: a cache whose key type is inferred from
+`cache.insert("name", data)` is now keyed by `String`, not `&'static str`.
 
 * **Breaking:** the single-flight methods of `concurrent::SyncCache` and
   `concurrent::AsyncCache` (`get_or_try_insert_with_buf`, `get_or_try_insert`,

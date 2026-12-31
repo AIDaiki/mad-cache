@@ -138,7 +138,7 @@ Starting with 0.1.1, enable `typed` for typed caches. Add `zerocopy` with
 
 ```toml
 [dependencies]
-mad-cache = { version = "0.1.2", features = ["typed"] }
+mad-cache = { version = "0.2.0", features = ["typed"] }
 zerocopy = { version = "0.8.66", features = ["derive"] }
 ```
 
@@ -197,7 +197,7 @@ keys in the same cache:
 [dependencies]
 # `concurrent::HashCache` and `concurrent::BTreeCache` need no extra features.
 # Enable `dashmap` for sharded `concurrent::DashCache`:
-mad-cache = { version = "0.1.2", features = ["dashmap"] }
+mad-cache = { version = "0.2.0", features = ["dashmap"] }
 ```
 
 ```rust
@@ -352,7 +352,7 @@ the full measurements. For workloads with unbounded distinct keys, prefer
 
 ## Supported platforms
 
-`mad-cache` 0.1.2 supports the following backends:
+`mad-cache` 0.2.0 supports the following backends:
 * **Linux / Android:** `linux::madvise` (`MADV_FREE`), tested directly.
 * **macOS:** both `macos::madvise` (`MADV_FREE_REUSABLE`, default) and
   `macos::mach` (`mach_vm_purgable_control`, opt-in via `--features
@@ -376,7 +376,8 @@ cargo test
 
 ## Documentation
 
-* [CHANGELOG.md](CHANGELOG.md): release notes, including what's new in 0.1.2.
+* [CHANGELOG.md](CHANGELOG.md): release notes, including what's new in 0.2.0
+  and how to upgrade from 0.1.
 * [AGENTS.md](AGENTS.md): guide for contributors, both humans and AI agents.
 * [docs/ideas.md](docs/ideas.md): design decisions, open questions, and ideas.
 * [docs/plan.md](docs/plan.md): ordered development plan.

@@ -140,8 +140,9 @@ documented in [ideas.md](ideas.md).
   `try_insert_with` of the `typed` caches (D23). Done: "Borrow the key in the
   insert methods of typed caches"
   (Ic036b4392a7822f3b93aa114b248711acafeaeb6a6564cc58067f1c88f1cf233).
-- [ ] **4.6.** Release the breaking changes as `0.2.0`: crate version,
-  `CHANGELOG.md`, and `README.md`.
+- [x] **4.6.** Release the breaking changes as `0.2.0`: crate version,
+  `CHANGELOG.md`, and `README.md`. Done: "Bump mad-cache to 0.2.0"
+  (I8c8ac4487cc097d04d2bf6042c05bfb3085299cf44dffefad3ca503878192b96).
 
 ## Revisions
 
