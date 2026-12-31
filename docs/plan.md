@@ -110,8 +110,10 @@ documented in [ideas.md](ideas.md).
   the requested range (D22). Done: "Add single-flight range reads to
   concurrent caches"
   (I3efcfecb8f0039ccc9faed17fe3e35efe64118eecdab04c1f99ed4b13b34c57d).
-- [ ] **3.9.** Take files and CAB archives out of their cached containers
-  with range reads in the recursive archive example (D22).
+- [x] **3.9.** Take files and CAB archives out of their cached containers
+  with range reads in the recursive archive example (D22). Done: "Read files
+  by range in the recursive archive example"
+  (Iaf61af45afcc1073440010dc5cbc597e833cd0efebd053a727c5177341f3829b).
 
 ## Revisions
 

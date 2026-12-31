@@ -264,7 +264,9 @@ optional `concurrent::DashCache` enabled via `--features dashmap`) implement
 both `SyncCache` and `AsyncCache` on the same instance, and provide zero-cost
 `.blocking()` and `.asynchronous()` views for mixed sync+async pipelines. See
 [examples/recursive_archive.rs](examples/recursive_archive.rs) for a complete
-mixed async-download + sync-unpack nested archive example, and
+mixed async-download + sync-unpack nested archive example, which unpacks whole
+archives through the callbacks and takes single files out of them with range
+reads, and
 [examples/bisync2/main.rs](examples/bisync2/main.rs),
 [examples/maybe_async/main.rs](examples/maybe_async/main.rs),
 [examples/maybe_async_cfg2.rs](examples/maybe_async_cfg2.rs), or
