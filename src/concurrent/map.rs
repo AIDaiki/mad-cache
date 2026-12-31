@@ -33,10 +33,11 @@ use std::sync::{Arc, Mutex, Weak};
 
 use super::flight::{
     AccessError, ActiveEntry, Allocator, CachedSlice, LookupOutcome, MapBackend, PinnedBuf,
-    ReadLookup, SealTarget, get_async, get_into_async, get_into_sync, get_range_async,
-    get_range_into_async, get_range_into_sync, get_range_sync, get_sync, run_async, run_sync,
+    RangeError, ReadLookup, SealTarget, get_async, get_into_async, get_into_sync, get_range_async,
+    get_range_into_async, get_range_into_sync, get_range_sync, get_sync, run_async,
+    run_range_async, run_range_sync, run_sync,
 };
-use super::traits::{AsyncCache, ConcurrentCache, SyncCache, asynchronous, blocking};
+use super::traits::{AsyncCache, ConcurrentCache, KeyedCache, SyncCache, asynchronous, blocking};
 use crate::evict::{Evictor, Handle, Policy, entry_cost};
 use crate::sys::sealed::{PinnedStorage, SharedStorage};
 use crate::sys::{Backend, DefaultBackend, OutOfBounds};
@@ -109,15 +110,37 @@ impl<K> MapFamily<K> for BTreeFamily {
     type Map<V> = BTreeMap<K, V>;
 }
 
+/// Lookups in a `HashMap` or `BTreeMap` by `Q`: the key type of the map or a
+/// borrowed form of it. The bounds on `Q` differ between the two maps, so
+/// they live in the implementations.
+trait KeyLookup<Q: ?Sized, B: Backend, Sealer> {
+    fn get(&self, key: &Q) -> Option<&MapEntry<B, Sealer>>;
+    fn remove(&mut self, key: &Q) -> Option<MapEntry<B, Sealer>>;
+}
+
 /// Internal map abstraction shared by `HashMap` and `BTreeMap` concurrent
 /// caches.
-trait KeyMap<K, B: Backend, Sealer>: Send + 'static {
-    fn get(&self, key: &K) -> Option<&MapEntry<B, Sealer>>;
+trait KeyMap<K, B: Backend, Sealer>: KeyLookup<K, B, Sealer> + Send + 'static {
     fn insert(&mut self, key: K, value: MapEntry<B, Sealer>) -> Option<MapEntry<B, Sealer>>;
-    fn remove(&mut self, key: &K) -> Option<MapEntry<B, Sealer>>;
     fn drain_shared(&mut self) -> Vec<Arc<B::Shared>>;
     #[cfg(test)]
     fn visit_discardable(&self, f: &mut dyn FnMut(&Arc<B::Shared>));
+}
+
+impl<K, Q, S, B, Sealer> KeyLookup<Q, B, Sealer> for HashMap<K, MapEntry<B, Sealer>, S>
+where
+    K: Borrow<Q> + Eq + Hash,
+    Q: Eq + Hash + ?Sized,
+    S: BuildHasher,
+    B: Backend,
+{
+    fn get(&self, key: &Q) -> Option<&MapEntry<B, Sealer>> {
+        HashMap::get(self, key)
+    }
+
+    fn remove(&mut self, key: &Q) -> Option<MapEntry<B, Sealer>> {
+        HashMap::remove(self, key)
+    }
 }
 
 impl<K, S, B, Sealer> KeyMap<K, B, Sealer> for HashMap<K, MapEntry<B, Sealer>, S>
@@ -127,16 +150,8 @@ where
     B: Backend + 'static,
     Sealer: Send + Sync + 'static,
 {
-    fn get(&self, key: &K) -> Option<&MapEntry<B, Sealer>> {
-        HashMap::get(self, key)
-    }
-
     fn insert(&mut self, key: K, value: MapEntry<B, Sealer>) -> Option<MapEntry<B, Sealer>> {
         HashMap::insert(self, key, value)
-    }
-
-    fn remove(&mut self, key: &K) -> Option<MapEntry<B, Sealer>> {
-        HashMap::remove(self, key)
     }
 
     fn drain_shared(&mut self) -> Vec<Arc<B::Shared>> {
@@ -158,22 +173,29 @@ where
     }
 }
 
+impl<K, Q, B, Sealer> KeyLookup<Q, B, Sealer> for BTreeMap<K, MapEntry<B, Sealer>>
+where
+    K: Borrow<Q> + Ord,
+    Q: Ord + ?Sized,
+    B: Backend,
+{
+    fn get(&self, key: &Q) -> Option<&MapEntry<B, Sealer>> {
+        BTreeMap::get(self, key)
+    }
+
+    fn remove(&mut self, key: &Q) -> Option<MapEntry<B, Sealer>> {
+        BTreeMap::remove(self, key)
+    }
+}
+
 impl<K, B, Sealer> KeyMap<K, B, Sealer> for BTreeMap<K, MapEntry<B, Sealer>>
 where
     K: Ord + Send + 'static,
     B: Backend + 'static,
     Sealer: Send + Sync + 'static,
 {
-    fn get(&self, key: &K) -> Option<&MapEntry<B, Sealer>> {
-        BTreeMap::get(self, key)
-    }
-
     fn insert(&mut self, key: K, value: MapEntry<B, Sealer>) -> Option<MapEntry<B, Sealer>> {
         BTreeMap::insert(self, key, value)
-    }
-
-    fn remove(&mut self, key: &K) -> Option<MapEntry<B, Sealer>> {
-        BTreeMap::remove(self, key)
     }
 
     fn drain_shared(&mut self) -> Vec<Arc<B::Shared>> {
@@ -544,16 +566,18 @@ where
     }
 }
 
-impl<F, K, B> MapBackend<K, B> for MapCore<F, K, B>
+impl<F, K, Q, B> MapBackend<Q, B> for MapCore<F, K, B>
 where
     F: MapFamily<K> + Send + Sync + 'static,
-    F::Map<MapEntry<B, MapSealer<F, K, B>>>: KeyMap<K, B, MapSealer<F, K, B>>,
+    F::Map<MapEntry<B, MapSealer<F, K, B>>>:
+        KeyMap<K, B, MapSealer<F, K, B>> + KeyLookup<Q, B, MapSealer<F, K, B>>,
     K: Clone + Send + Sync + 'static,
+    Q: ToOwned<Owned = K> + ?Sized,
     B: Backend + 'static,
 {
     type Sealer = MapSealer<F, K, B>;
 
-    fn lookup_or_start(&self, key: &K) -> LookupOutcome<B, Self::Sealer> {
+    fn lookup_or_start(&self, key: &Q) -> LookupOutcome<B, Self::Sealer> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.map.get(key) {
             return match existing {
@@ -566,18 +590,17 @@ where
             };
         }
         let id = guard.alloc_id();
+        let key = key.to_owned();
         let sealer = MapSealer {
             state: Arc::downgrade(&self.state),
             key: key.clone(),
         };
         let (entry, producer_guard) = ActiveEntry::new(id, sealer);
-        let _ = guard
-            .map
-            .insert(key.clone(), MapEntry::Active { id, entry });
+        let _ = guard.map.insert(key, MapEntry::Active { id, entry });
         LookupOutcome::Produce(producer_guard)
     }
 
-    fn lookup_read(&self, key: &K) -> ReadLookup<B, Self::Sealer> {
+    fn lookup_read(&self, key: &Q) -> ReadLookup<B, Self::Sealer> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match guard.map.get(key) {
             None => ReadLookup::Miss,
@@ -590,12 +613,12 @@ where
         }
     }
 
-    fn record_hit(&self, _key: &K, id: u64, handle: Handle) {
+    fn record_hit(&self, _key: &Q, id: u64, handle: Handle) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.evictor.on_hit_if(handle, |&(_, cur)| cur == id);
     }
 
-    fn remove_reclaimed(&self, key: &K, id: u64) {
+    fn remove_reclaimed(&self, key: &Q, id: u64) {
         let removed = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let matches = guard.map.get(key).is_some_and(|e| e.id() == id);
@@ -765,15 +788,28 @@ where
 
     /// Copies `data` into discardable memory under `key`, replacing any
     /// existing entry.
-    pub fn insert(&self, key: K, data: &[u8]) -> io::Result<bool> {
+    ///
+    /// The key is borrowed, and the cache stores its own copy of it.
+    pub fn insert<Q>(&self, key: &Q, data: &[u8]) -> io::Result<bool>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
+    {
+        let key = key.to_owned();
         self.core
             .insert_using(key, data.len(), || B::new(data).map(B::into_shared))
     }
 
     /// Seals `buf` into discardable memory and installs it under `key`,
     /// replacing any existing entry.
-    pub fn insert_pinned(&self, key: K, buf: PinnedBuf<B>) -> io::Result<bool> {
-        self.core.insert_pinned(key, buf)
+    ///
+    /// The key is borrowed, and the cache stores its own copy of it.
+    pub fn insert_pinned<Q>(&self, key: &Q, buf: PinnedBuf<B>) -> io::Result<bool>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
+    {
+        self.core.insert_pinned(key.to_owned(), buf)
     }
 
     #[cfg(test)]
@@ -823,7 +859,34 @@ where
     }
 }
 
-impl<K, S, B> ConcurrentCache<K> for HashCache<K, S, B>
+#[cfg(test)]
+impl<K, S> HashCache<K, S, crate::sys::Madvise>
+where
+    K: Eq + Hash + Clone + Send + Sync + 'static,
+    S: BuildHasher + Send + Sync + 'static,
+{
+    pub(crate) fn force_discard_page<Q>(&self, key: &Q, page_index: usize) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        let data = {
+            let guard = self.core.state.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.map.get(key) {
+                Some(MapEntry::Discardable { data, .. }) => Some(Arc::clone(data)),
+                _ => None,
+            }
+        };
+        if let Some(d) = data {
+            d.force_discard_page(page_index);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl<K, S, B> ConcurrentCache for HashCache<K, S, B>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
     S: BuildHasher + Send + Sync + 'static,
@@ -847,40 +910,49 @@ where
         HashCache::mapped_bytes(self)
     }
 
-    fn contains_key(&self, key: &K) -> bool {
-        HashCache::contains_key(self, key)
-    }
-
-    fn slice_len(&self, key: &K) -> Option<usize> {
-        HashCache::slice_len(self, key)
-    }
-
-    fn remove(&self, key: &K) -> bool {
-        HashCache::remove(self, key)
-    }
-
     fn clear(&self) {
         HashCache::clear(self);
     }
+}
 
-    fn insert(&self, key: K, data: &[u8]) -> io::Result<bool> {
+impl<K, Q, S, B> KeyedCache<Q> for HashCache<K, S, B>
+where
+    K: Borrow<Q> + Eq + Hash + Clone + Send + Sync + 'static,
+    Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
+    S: BuildHasher + Send + Sync + 'static,
+    B: Backend + 'static,
+{
+    fn contains_key(&self, key: &Q) -> bool {
+        HashCache::contains_key(self, key)
+    }
+
+    fn slice_len(&self, key: &Q) -> Option<usize> {
+        HashCache::slice_len(self, key)
+    }
+
+    fn remove(&self, key: &Q) -> bool {
+        HashCache::remove(self, key)
+    }
+
+    fn insert(&self, key: &Q, data: &[u8]) -> io::Result<bool> {
         HashCache::insert(self, key, data)
     }
 
-    fn insert_pinned(&self, key: K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
+    fn insert_pinned(&self, key: &Q, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
         HashCache::insert_pinned(self, key, buf)
     }
 }
 
-impl<K, S, B> SyncCache<K> for HashCache<K, S, B>
+impl<K, Q, S, B> SyncCache<Q> for HashCache<K, S, B>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
+    K: Borrow<Q> + Eq + Hash + Clone + Send + Sync + 'static,
+    Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
     S: BuildHasher + Send + Sync + 'static,
     B: Backend + 'static,
 {
     fn get_or_try_insert_with_buf<P, U, A, Buf, R, E>(
         &self,
-        key: K,
+        key: &Q,
         produce: P,
         use_data: U,
         alloc_buf: A,
@@ -894,35 +966,49 @@ where
         run_sync(&self.core, key, produce, use_data, alloc_buf)
     }
 
-    fn get(&self, key: &K) -> Option<Vec<u8>> {
+    fn get_range_into_or_try_insert<P, E>(
+        &self,
+        key: &Q,
+        offset: usize,
+        dst: &mut [u8],
+        produce: P,
+    ) -> Result<(), RangeError<E>>
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> Result<PinnedBuf<Self::Backend>, E>,
+    {
+        run_range_sync(&self.core, key, offset, dst, produce)
+    }
+
+    fn get(&self, key: &Q) -> Option<Vec<u8>> {
         get_sync(&self.core, key)
     }
 
-    fn get_into(&self, key: &K, dst: &mut Vec<u8>) -> bool {
+    fn get_into(&self, key: &Q, dst: &mut Vec<u8>) -> bool {
         get_into_sync(&self.core, key, dst)
     }
 
-    fn get_range<Rg>(&self, key: &K, range: Rg) -> Result<Option<Vec<u8>>, OutOfBounds>
+    fn get_range<Rg>(&self, key: &Q, range: Rg) -> Result<Option<Vec<u8>>, OutOfBounds>
     where
         Rg: RangeBounds<usize>,
     {
         get_range_sync(&self.core, key, range)
     }
 
-    fn get_range_into(&self, key: &K, offset: usize, dst: &mut [u8]) -> Result<bool, OutOfBounds> {
+    fn get_range_into(&self, key: &Q, offset: usize, dst: &mut [u8]) -> Result<bool, OutOfBounds> {
         get_range_into_sync(&self.core, key, offset, dst)
     }
 }
 
-impl<K, S, B> AsyncCache<K> for HashCache<K, S, B>
+impl<K, Q, S, B> AsyncCache<Q> for HashCache<K, S, B>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
+    K: Borrow<Q> + Eq + Hash + Clone + Send + Sync + 'static,
+    Q: Eq + Hash + ToOwned<Owned = K> + Sync + ?Sized,
     S: BuildHasher + Send + Sync + 'static,
     B: Backend + 'static,
 {
     fn get_or_try_insert_with_buf<P, PFut, U, UFut, A, AFut, Buf, R, E>(
         &self,
-        key: K,
+        key: &Q,
         produce: P,
         use_data: U,
         alloc_buf: A,
@@ -941,17 +1027,32 @@ where
         run_async(&self.core, key, produce, use_data, alloc_buf)
     }
 
-    fn get(&self, key: &K) -> impl Future<Output = Option<Vec<u8>>> + Send {
+    fn get_range_into_or_try_insert<P, PFut, E>(
+        &self,
+        key: &Q,
+        offset: usize,
+        dst: &mut [u8],
+        produce: P,
+    ) -> impl Future<Output = Result<(), RangeError<E>>> + Send
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+        PFut: Future<Output = Result<PinnedBuf<Self::Backend>, E>> + Send,
+        E: Send,
+    {
+        run_range_async(&self.core, key, offset, dst, produce)
+    }
+
+    fn get(&self, key: &Q) -> impl Future<Output = Option<Vec<u8>>> + Send {
         get_async(&self.core, key)
     }
 
-    fn get_into(&self, key: &K, dst: &mut Vec<u8>) -> impl Future<Output = bool> + Send {
+    fn get_into(&self, key: &Q, dst: &mut Vec<u8>) -> impl Future<Output = bool> + Send {
         get_into_async(&self.core, key, dst)
     }
 
     fn get_range<Rg>(
         &self,
-        key: &K,
+        key: &Q,
         range: Rg,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, OutOfBounds>> + Send
     where
@@ -962,7 +1063,7 @@ where
 
     fn get_range_into(
         &self,
-        key: &K,
+        key: &Q,
         offset: usize,
         dst: &mut [u8],
     ) -> impl Future<Output = Result<bool, OutOfBounds>> + Send {
@@ -1096,15 +1197,28 @@ where
 
     /// Copies `data` into discardable memory under `key`, replacing any
     /// existing entry.
-    pub fn insert(&self, key: K, data: &[u8]) -> io::Result<bool> {
+    ///
+    /// The key is borrowed, and the cache stores its own copy of it.
+    pub fn insert<Q>(&self, key: &Q, data: &[u8]) -> io::Result<bool>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ToOwned<Owned = K> + ?Sized,
+    {
+        let key = key.to_owned();
         self.core
             .insert_using(key, data.len(), || B::new(data).map(B::into_shared))
     }
 
     /// Seals `buf` into discardable memory and installs it under `key`,
     /// replacing any existing entry.
-    pub fn insert_pinned(&self, key: K, buf: PinnedBuf<B>) -> io::Result<bool> {
-        self.core.insert_pinned(key, buf)
+    ///
+    /// The key is borrowed, and the cache stores its own copy of it.
+    pub fn insert_pinned<Q>(&self, key: &Q, buf: PinnedBuf<B>) -> io::Result<bool>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ToOwned<Owned = K> + ?Sized,
+    {
+        self.core.insert_pinned(key.to_owned(), buf)
     }
 
     #[cfg(test)]
@@ -1138,7 +1252,7 @@ where
     }
 }
 
-impl<K, B> ConcurrentCache<K> for BTreeCache<K, B>
+impl<K, B> ConcurrentCache for BTreeCache<K, B>
 where
     K: Ord + Clone + Send + Sync + 'static,
     B: Backend + 'static,
@@ -1161,39 +1275,47 @@ where
         BTreeCache::mapped_bytes(self)
     }
 
-    fn contains_key(&self, key: &K) -> bool {
-        BTreeCache::contains_key(self, key)
-    }
-
-    fn slice_len(&self, key: &K) -> Option<usize> {
-        BTreeCache::slice_len(self, key)
-    }
-
-    fn remove(&self, key: &K) -> bool {
-        BTreeCache::remove(self, key)
-    }
-
     fn clear(&self) {
         BTreeCache::clear(self);
     }
+}
 
-    fn insert(&self, key: K, data: &[u8]) -> io::Result<bool> {
+impl<K, Q, B> KeyedCache<Q> for BTreeCache<K, B>
+where
+    K: Borrow<Q> + Ord + Clone + Send + Sync + 'static,
+    Q: Ord + ToOwned<Owned = K> + ?Sized,
+    B: Backend + 'static,
+{
+    fn contains_key(&self, key: &Q) -> bool {
+        BTreeCache::contains_key(self, key)
+    }
+
+    fn slice_len(&self, key: &Q) -> Option<usize> {
+        BTreeCache::slice_len(self, key)
+    }
+
+    fn remove(&self, key: &Q) -> bool {
+        BTreeCache::remove(self, key)
+    }
+
+    fn insert(&self, key: &Q, data: &[u8]) -> io::Result<bool> {
         BTreeCache::insert(self, key, data)
     }
 
-    fn insert_pinned(&self, key: K, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
+    fn insert_pinned(&self, key: &Q, buf: PinnedBuf<Self::Backend>) -> io::Result<bool> {
         BTreeCache::insert_pinned(self, key, buf)
     }
 }
 
-impl<K, B> SyncCache<K> for BTreeCache<K, B>
+impl<K, Q, B> SyncCache<Q> for BTreeCache<K, B>
 where
-    K: Ord + Clone + Send + Sync + 'static,
+    K: Borrow<Q> + Ord + Clone + Send + Sync + 'static,
+    Q: Ord + ToOwned<Owned = K> + ?Sized,
     B: Backend + 'static,
 {
     fn get_or_try_insert_with_buf<P, U, A, Buf, R, E>(
         &self,
-        key: K,
+        key: &Q,
         produce: P,
         use_data: U,
         alloc_buf: A,
@@ -1207,34 +1329,48 @@ where
         run_sync(&self.core, key, produce, use_data, alloc_buf)
     }
 
-    fn get(&self, key: &K) -> Option<Vec<u8>> {
+    fn get_range_into_or_try_insert<P, E>(
+        &self,
+        key: &Q,
+        offset: usize,
+        dst: &mut [u8],
+        produce: P,
+    ) -> Result<(), RangeError<E>>
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> Result<PinnedBuf<Self::Backend>, E>,
+    {
+        run_range_sync(&self.core, key, offset, dst, produce)
+    }
+
+    fn get(&self, key: &Q) -> Option<Vec<u8>> {
         get_sync(&self.core, key)
     }
 
-    fn get_into(&self, key: &K, dst: &mut Vec<u8>) -> bool {
+    fn get_into(&self, key: &Q, dst: &mut Vec<u8>) -> bool {
         get_into_sync(&self.core, key, dst)
     }
 
-    fn get_range<Rg>(&self, key: &K, range: Rg) -> Result<Option<Vec<u8>>, OutOfBounds>
+    fn get_range<Rg>(&self, key: &Q, range: Rg) -> Result<Option<Vec<u8>>, OutOfBounds>
     where
         Rg: RangeBounds<usize>,
     {
         get_range_sync(&self.core, key, range)
     }
 
-    fn get_range_into(&self, key: &K, offset: usize, dst: &mut [u8]) -> Result<bool, OutOfBounds> {
+    fn get_range_into(&self, key: &Q, offset: usize, dst: &mut [u8]) -> Result<bool, OutOfBounds> {
         get_range_into_sync(&self.core, key, offset, dst)
     }
 }
 
-impl<K, B> AsyncCache<K> for BTreeCache<K, B>
+impl<K, Q, B> AsyncCache<Q> for BTreeCache<K, B>
 where
-    K: Ord + Clone + Send + Sync + 'static,
+    K: Borrow<Q> + Ord + Clone + Send + Sync + 'static,
+    Q: Ord + ToOwned<Owned = K> + Sync + ?Sized,
     B: Backend + 'static,
 {
     fn get_or_try_insert_with_buf<P, PFut, U, UFut, A, AFut, Buf, R, E>(
         &self,
-        key: K,
+        key: &Q,
         produce: P,
         use_data: U,
         alloc_buf: A,
@@ -1253,17 +1389,32 @@ where
         run_async(&self.core, key, produce, use_data, alloc_buf)
     }
 
-    fn get(&self, key: &K) -> impl Future<Output = Option<Vec<u8>>> + Send {
+    fn get_range_into_or_try_insert<P, PFut, E>(
+        &self,
+        key: &Q,
+        offset: usize,
+        dst: &mut [u8],
+        produce: P,
+    ) -> impl Future<Output = Result<(), RangeError<E>>> + Send
+    where
+        P: FnOnce(Allocator<Self::Backend>) -> PFut + Send,
+        PFut: Future<Output = Result<PinnedBuf<Self::Backend>, E>> + Send,
+        E: Send,
+    {
+        run_range_async(&self.core, key, offset, dst, produce)
+    }
+
+    fn get(&self, key: &Q) -> impl Future<Output = Option<Vec<u8>>> + Send {
         get_async(&self.core, key)
     }
 
-    fn get_into(&self, key: &K, dst: &mut Vec<u8>) -> impl Future<Output = bool> + Send {
+    fn get_into(&self, key: &Q, dst: &mut Vec<u8>) -> impl Future<Output = bool> + Send {
         get_into_async(&self.core, key, dst)
     }
 
     fn get_range<Rg>(
         &self,
-        key: &K,
+        key: &Q,
         range: Rg,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, OutOfBounds>> + Send
     where
@@ -1274,10 +1425,46 @@ where
 
     fn get_range_into(
         &self,
-        key: &K,
+        key: &Q,
         offset: usize,
         dst: &mut [u8],
     ) -> impl Future<Output = Result<bool, OutOfBounds>> + Send {
         get_range_into_async(&self.core, key, offset, dst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Limits;
+
+    #[test]
+    fn engine_looks_keys_up_by_a_borrowed_form() {
+        // The single-flight engine is asked for `String` keys by `&str`.
+        fn exercise<T: MapBackend<str, DefaultBackend>>(table: &T) {
+            let mut dst = [0u8; 3];
+            let produced: Result<(), RangeError<io::Error>> =
+                run_range_sync(table, "name", 1, &mut dst, |alloc| {
+                    alloc.from_slice(b"abcde")
+                });
+            produced.unwrap();
+            assert_eq!(&dst, b"bcd");
+            assert_eq!(get_sync(table, "name").as_deref(), Some(&b"abcde"[..]));
+            assert_eq!(get_sync(table, "other"), None);
+        }
+
+        let hash = HashCache::<String>::new(Policy::NoEviction);
+        exercise(&hash.core);
+        assert_eq!(hash.slice_len("name"), Some(5));
+        assert!(hash.force_discard("name"));
+        assert_eq!(get_sync(&hash.core, "name"), None);
+        assert!(hash.is_empty());
+        hash.check_invariants();
+
+        // The ordered map needs `Ord` of the borrowed form, not `Hash`.
+        let tree = BTreeCache::<String>::new(Policy::Lru(Limits::entries(2)));
+        exercise(&tree.core);
+        assert_eq!(tree.slice_len("name"), Some(5));
+        tree.check_invariants();
     }
 }

@@ -31,7 +31,7 @@ const PAYLOAD_LEN: usize = 4096;
 #[bisync]
 async fn load_raw<C: Cache<String>>(cache: &C, id: u8) -> io::Result<Vec<u8>> {
     let slice = cache
-        .get_or_fetch(format!("raw:{id}"), |alloc| async move {
+        .get_or_fetch(&format!("raw:{id}"), |alloc| async move {
             let mut buf = alloc.alloc(PAYLOAD_LEN)?;
             for (i, byte) in buf.iter_mut().enumerate() {
                 *byte = id.wrapping_mul(17).wrapping_add((i % 251) as u8);
@@ -55,7 +55,7 @@ pub async fn load_decoded<C: Cache<String>>(
 ) -> io::Result<(usize, bool)> {
     match cache
         .get_or_try_insert_with_buf(
-            format!("decoded:{id}"),
+            &format!("decoded:{id}"),
             |alloc| async move {
                 let raw = load_raw(cache, id).await?;
                 let mut buf = alloc.alloc(raw.len())?;
@@ -92,7 +92,7 @@ pub async fn load_decoded<C: Cache<String>>(
 pub async fn load_chain<C: Cache<String> + Copy>(cache: C, depth: u8) -> io::Result<Vec<u8>> {
     cache
         .get_or_try_insert(
-            format!("chain:{depth}"),
+            &format!("chain:{depth}"),
             |alloc| async move {
                 if depth == 0 {
                     return alloc.from_slice(&[0]);

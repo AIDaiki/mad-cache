@@ -180,7 +180,7 @@ fn run_one_round<B: Backend>(
         HashCache::with_capacity(Policy::NoEviction, c.entries);
     let t0 = Instant::now();
     for i in 0..c.entries {
-        assert!(cache.insert(i, black_box(nonzero)).unwrap());
+        assert!(cache.insert(&i, black_box(nonzero)).unwrap());
     }
     let d_ins = t0.elapsed();
 
@@ -204,7 +204,7 @@ fn run_one_round<B: Backend>(
     if cache.len() < c.entries {
         for i in 0..c.entries {
             if !cache.contains_key(&i) {
-                let _ = cache.insert(i, black_box(nonzero));
+                let _ = cache.insert(&i, black_box(nonzero));
             }
         }
     }
@@ -241,7 +241,7 @@ fn run_one_round<B: Backend>(
         HashCache::with_capacity(Policy::NoEviction, c.entries);
     let t0 = Instant::now();
     for i in 0..c.entries {
-        assert!(zero_cache.insert(i, black_box(zeros)).unwrap());
+        assert!(zero_cache.insert(&i, black_box(zeros)).unwrap());
     }
     let d_zero = t0.elapsed();
     drop(zero_cache);

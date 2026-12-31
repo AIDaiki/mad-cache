@@ -187,7 +187,7 @@ mod tests {
         assert_eq!(h.get("k").as_deref(), Some(b"v".as_slice()));
 
         let mut b = BTreeCache::new(Policy::NoEviction);
-        b.insert(1u32, b"v").unwrap();
+        b.insert(&1u32, b"v").unwrap();
         assert_eq!(b.get(&1).as_deref(), Some(b"v".as_slice()));
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -197,7 +197,7 @@ mod tests {
             assert_eq!(lh.get("k").as_deref(), Some(b"v".as_slice()));
 
             let mut lb = linux::madvise::BTreeCache::new(Policy::NoEviction);
-            lb.insert(1u32, b"v").unwrap();
+            lb.insert(&1u32, b"v").unwrap();
             assert_eq!(lb.get(&1).as_deref(), Some(b"v".as_slice()));
         }
 
@@ -208,7 +208,7 @@ mod tests {
             assert_eq!(mh.get("k").as_deref(), Some(b"v".as_slice()));
 
             let mut mb = macos::madvise::BTreeCache::new(Policy::NoEviction);
-            mb.insert(1u32, b"v").unwrap();
+            mb.insert(&1u32, b"v").unwrap();
             assert_eq!(mb.get(&1).as_deref(), Some(b"v".as_slice()));
 
             let mut ph = macos::mach::HashCache::new(Policy::NoEviction);
@@ -216,7 +216,7 @@ mod tests {
             assert_eq!(ph.get("k").as_deref(), Some(b"v".as_slice()));
 
             let mut pb = macos::mach::BTreeCache::new(Policy::NoEviction);
-            pb.insert(1u32, b"v").unwrap();
+            pb.insert(&1u32, b"v").unwrap();
             assert_eq!(pb.get(&1).as_deref(), Some(b"v".as_slice()));
         }
 
@@ -227,7 +227,7 @@ mod tests {
             assert_eq!(rh.get("k").as_deref(), Some(b"v".as_slice()));
 
             let mut rb = windows::mem_reset::BTreeCache::new(Policy::NoEviction);
-            rb.insert(1u32, b"v").unwrap();
+            rb.insert(&1u32, b"v").unwrap();
             assert_eq!(rb.get(&1).as_deref(), Some(b"v".as_slice()));
 
             let mut oh = windows::offer::HashCache::new(Policy::NoEviction);
@@ -235,7 +235,7 @@ mod tests {
             assert_eq!(oh.get("k").as_deref(), Some(b"v".as_slice()));
 
             let mut ob = windows::offer::BTreeCache::new(Policy::NoEviction);
-            ob.insert(1u32, b"v").unwrap();
+            ob.insert(&1u32, b"v").unwrap();
             assert_eq!(ob.get(&1).as_deref(), Some(b"v".as_slice()));
         }
     }

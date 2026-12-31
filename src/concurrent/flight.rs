@@ -182,11 +182,75 @@ impl<E: fmt::Display> fmt::Display for AccessError<E> {
     }
 }
 
+// `Callback` displays its inner error, so `source` continues with the inner
+// error's own source instead of repeating that error.
 impl<E: std::error::Error + 'static> std::error::Error for AccessError<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Callback(err) => Some(err),
+            Self::Callback(err) => err.source(),
             Self::BufferTooSmall { .. } => None,
+        }
+    }
+}
+
+/// Error returned by the single-flight range reads
+/// (`get_range_into_or_try_insert` of [`SyncCache`] and [`AsyncCache`]).
+///
+/// [`SyncCache`]: super::SyncCache
+/// [`AsyncCache`]: super::AsyncCache
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RangeError<E> {
+    /// Error returned by the `produce` callback.
+    Callback(E),
+    /// The requested range exceeds the cached slice.
+    OutOfBounds(OutOfBounds),
+}
+
+impl<E> RangeError<E> {
+    /// Extracts the inner callback error, returning `None` for
+    /// [`RangeError::OutOfBounds`].
+    pub fn into_callback(self) -> Option<E> {
+        match self {
+            Self::Callback(err) => Some(err),
+            Self::OutOfBounds(_) => None,
+        }
+    }
+}
+
+impl<E> From<OutOfBounds> for RangeError<E> {
+    fn from(err: OutOfBounds) -> Self {
+        Self::OutOfBounds(err)
+    }
+}
+
+impl<E: fmt::Display> fmt::Display for RangeError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Callback(err) => fmt::Display::fmt(err, f),
+            Self::OutOfBounds(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+// Both variants display their inner error, so `source` continues with the
+// inner error's own source instead of repeating that error.
+impl<E: std::error::Error + 'static> std::error::Error for RangeError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Callback(err) => err.source(),
+            Self::OutOfBounds(_) => None,
+        }
+    }
+}
+
+/// Reports a range that exceeds the cached slice as
+/// [`io::ErrorKind::UnexpectedEof`], with the [`OutOfBounds`] details as the
+/// inner error.
+impl From<RangeError<io::Error>> for io::Error {
+    fn from(err: RangeError<io::Error>) -> Self {
+        match err {
+            RangeError::Callback(err) => err,
+            RangeError::OutOfBounds(err) => io::Error::new(io::ErrorKind::UnexpectedEof, err),
         }
     }
 }
@@ -908,25 +972,31 @@ pub(crate) enum ReadLookup<B: Backend, S> {
 
 /// Internal map-backend operations shared by `HashCache`, `BTreeCache`, and
 /// `DashCache` so all three reuse the exact same single-flight engine.
-pub(crate) trait MapBackend<K, B: Backend>: Sync {
+///
+/// `Q` is the form in which callers pass the key: the key type of the map or
+/// a borrowed form of it that can make a key (`Q: ToOwned`).
+pub(crate) trait MapBackend<Q: ?Sized, B: Backend>: Sync {
     type Sealer: SealTarget<B> + 'static;
 
-    fn lookup_or_start(&self, key: &K) -> LookupOutcome<B, Self::Sealer>;
-    fn lookup_read(&self, key: &K) -> ReadLookup<B, Self::Sealer>;
-    fn record_hit(&self, key: &K, id: u64, handle: Handle);
-    fn remove_reclaimed(&self, key: &K, id: u64);
+    fn lookup_or_start(&self, key: &Q) -> LookupOutcome<B, Self::Sealer>;
+    fn lookup_read(&self, key: &Q) -> ReadLookup<B, Self::Sealer>;
+    fn record_hit(&self, key: &Q, id: u64, handle: Handle);
+    fn remove_reclaimed(&self, key: &Q, id: u64);
 }
 
 /// Synchronous three-callback single-flight driver.
-pub(crate) fn run_sync<T, K, B, P, U, A, Buf, R, E>(
+///
+/// The key is borrowed, so a hit neither needs nor clones an owned key.
+pub(crate) fn run_sync<T, Q, B, P, U, A, Buf, R, E>(
     table: &T,
-    key: K,
+    key: &Q,
     produce: P,
     use_data: U,
     alloc_buf: A,
 ) -> Result<R, AccessError<E>>
 where
-    T: MapBackend<K, B> + ?Sized,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: ?Sized,
     B: Backend + 'static,
     P: FnOnce(Allocator<B>) -> Result<PinnedBuf<B>, E>,
     U: FnOnce(CachedSlice<Buf, B>) -> Result<R, E>,
@@ -939,7 +1009,7 @@ where
     let mut reused_buf: Option<Buf> = None;
 
     loop {
-        let (shared, entry_id, hit_handle) = match table.lookup_or_start(&key) {
+        let (shared, entry_id, hit_handle) = match table.lookup_or_start(key) {
             LookupOutcome::Produce(guard) => {
                 let prod = produce.take().expect("produce called at most once");
                 let pinned_buf = prod(Allocator::new()).map_err(AccessError::Callback)?;
@@ -995,29 +1065,29 @@ where
             .expect("0..shared.len() is always in bounds");
         if intact {
             if let Some(handle) = hit_handle {
-                table.record_hit(&key, entry_id, handle);
+                table.record_hit(key, entry_id, handle);
             }
             let slice = CachedSlice::from_copied(buf, len);
             let consumer = use_data.take().expect("use_data called at most once");
             return consumer(slice).map_err(AccessError::Callback);
         }
 
-        table.remove_reclaimed(&key, entry_id);
+        table.remove_reclaimed(key, entry_id);
         reused_buf = Some(buf);
     }
 }
 
 /// Asynchronous three-callback single-flight driver.
-pub(crate) async fn run_async<T, K, B, P, PFut, U, UFut, A, AFut, Buf, R, E>(
+pub(crate) async fn run_async<T, Q, B, P, PFut, U, UFut, A, AFut, Buf, R, E>(
     table: &T,
-    key: K,
+    key: &Q,
     produce: P,
     use_data: U,
     alloc_buf: A,
 ) -> Result<R, AccessError<E>>
 where
-    T: MapBackend<K, B> + ?Sized,
-    K: Send,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: Sync + ?Sized,
     B: Backend + 'static,
     P: FnOnce(Allocator<B>) -> PFut + Send,
     PFut: Future<Output = Result<PinnedBuf<B>, E>> + Send,
@@ -1035,7 +1105,7 @@ where
     let mut reused_buf: Option<Buf> = None;
 
     loop {
-        let (shared, entry_id, hit_handle) = match table.lookup_or_start(&key) {
+        let (shared, entry_id, hit_handle) = match table.lookup_or_start(key) {
             LookupOutcome::Produce(guard) => {
                 let prod = produce.take().expect("produce called at most once");
                 let pinned_buf = prod(Allocator::new())
@@ -1091,15 +1161,103 @@ where
             .expect("0..shared.len() is always in bounds");
         if intact {
             if let Some(handle) = hit_handle {
-                table.record_hit(&key, entry_id, handle);
+                table.record_hit(key, entry_id, handle);
             }
             let slice = CachedSlice::from_copied(buf, len);
             let consumer = use_data.take().expect("use_data called at most once");
             return consumer(slice).await.map_err(AccessError::Callback);
         }
 
-        table.remove_reclaimed(&key, entry_id);
+        table.remove_reclaimed(key, entry_id);
         reused_buf = Some(buf);
+    }
+}
+
+/// Synchronous single-flight range read.
+///
+/// Copies `slice[offset..offset + dst.len()]` for `key` into `dst`. A hit on
+/// discardable memory copies and verifies only the pages of that range. A
+/// miss, or a range whose pages were reclaimed, runs `produce` for the whole
+/// slice (or waits for the caller that already does) and copies the range
+/// from the pinned mapping, which is sealed when its last lease drops.
+///
+/// The key is borrowed, so a hit neither needs nor clones an owned key.
+pub(crate) fn run_range_sync<T, Q, B, P, E>(
+    table: &T,
+    key: &Q,
+    offset: usize,
+    dst: &mut [u8],
+    produce: P,
+) -> Result<(), RangeError<E>>
+where
+    T: MapBackend<Q, B> + ?Sized,
+    Q: ?Sized,
+    B: Backend + 'static,
+    P: FnOnce(Allocator<B>) -> Result<PinnedBuf<B>, E>,
+{
+    loop {
+        let (shared, id, handle) = match table.lookup_or_start(key) {
+            LookupOutcome::Produce(guard) => {
+                let buf = produce(Allocator::new()).map_err(RangeError::Callback)?;
+                let lease = guard.complete(buf);
+                copy_pinned_range(lease.as_slice(), offset, dst)?;
+                return Ok(());
+            }
+            LookupOutcome::Active(active) => match active.attach_sync() {
+                AttachOutcome::Pinned(lease) => {
+                    copy_pinned_range(lease.as_slice(), offset, dst)?;
+                    return Ok(());
+                }
+                AttachOutcome::Sealed { id, data } => (data, id, None),
+                AttachOutcome::Retry => continue,
+            },
+            LookupOutcome::Discardable { id, handle, data } => (data, id, Some(handle)),
+        };
+        if read_discardable_range(table, key, id, handle, &shared, offset, dst)? {
+            return Ok(());
+        }
+    }
+}
+
+/// Asynchronous sibling of [`run_range_sync`].
+pub(crate) async fn run_range_async<T, Q, B, P, PFut, E>(
+    table: &T,
+    key: &Q,
+    offset: usize,
+    dst: &mut [u8],
+    produce: P,
+) -> Result<(), RangeError<E>>
+where
+    T: MapBackend<Q, B> + ?Sized,
+    Q: Sync + ?Sized,
+    B: Backend + 'static,
+    P: FnOnce(Allocator<B>) -> PFut + Send,
+    PFut: Future<Output = Result<PinnedBuf<B>, E>> + Send,
+    E: Send,
+{
+    loop {
+        let (shared, id, handle) = match table.lookup_or_start(key) {
+            LookupOutcome::Produce(guard) => {
+                let buf = produce(Allocator::new())
+                    .await
+                    .map_err(RangeError::Callback)?;
+                let lease = guard.complete(buf);
+                copy_pinned_range(lease.as_slice(), offset, dst)?;
+                return Ok(());
+            }
+            LookupOutcome::Active(active) => match active.attach_async().await {
+                AttachOutcome::Pinned(lease) => {
+                    copy_pinned_range(lease.as_slice(), offset, dst)?;
+                    return Ok(());
+                }
+                AttachOutcome::Sealed { id, data } => (data, id, None),
+                AttachOutcome::Retry => continue,
+            },
+            LookupOutcome::Discardable { id, handle, data } => (data, id, Some(handle)),
+        };
+        if read_discardable_range(table, key, id, handle, &shared, offset, dst)? {
+            return Ok(());
+        }
     }
 }
 
@@ -1120,9 +1278,9 @@ fn copy_pinned_range(src: &[u8], offset: usize, dst: &mut [u8]) -> Result<bool, 
     Ok(true)
 }
 
-fn read_discardable_range<T, K, B>(
+fn read_discardable_range<T, Q, B>(
     table: &T,
-    key: &K,
+    key: &Q,
     id: u64,
     handle: Option<Handle>,
     data: &B::Shared,
@@ -1130,7 +1288,8 @@ fn read_discardable_range<T, K, B>(
     dst: &mut [u8],
 ) -> Result<bool, OutOfBounds>
 where
-    T: MapBackend<K, B> + ?Sized,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: ?Sized,
     B: Backend,
 {
     let intact = data.read_range_shared(offset, dst)?;
@@ -1145,16 +1304,17 @@ where
     }
 }
 
-fn read_discardable_bounds<T, K, B, Rg>(
+fn read_discardable_bounds<T, Q, B, Rg>(
     table: &T,
-    key: &K,
+    key: &Q,
     id: u64,
     handle: Option<Handle>,
     data: &B::Shared,
     range: Rg,
 ) -> Result<Option<Vec<u8>>, OutOfBounds>
 where
-    T: MapBackend<K, B> + ?Sized,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: ?Sized,
     B: Backend,
     Rg: RangeBounds<usize>,
 {
@@ -1172,15 +1332,16 @@ where
     }
 }
 
-fn read_discardable_all<T, K, B>(
+fn read_discardable_all<T, Q, B>(
     table: &T,
-    key: &K,
+    key: &Q,
     id: u64,
     handle: Option<Handle>,
     data: &B::Shared,
 ) -> Option<Vec<u8>>
 where
-    T: MapBackend<K, B> + ?Sized,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: ?Sized,
     B: Backend,
 {
     if let Some(bytes) = data.read_all_shared() {
@@ -1194,16 +1355,17 @@ where
     }
 }
 
-fn read_discardable_into<T, K, B>(
+fn read_discardable_into<T, Q, B>(
     table: &T,
-    key: &K,
+    key: &Q,
     id: u64,
     handle: Option<Handle>,
     data: &B::Shared,
     dst: &mut Vec<u8>,
 ) -> bool
 where
-    T: MapBackend<K, B> + ?Sized,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: ?Sized,
     B: Backend,
 {
     dst.resize(data.len(), 0);
@@ -1222,14 +1384,15 @@ where
     }
 }
 
-pub(crate) fn get_range_into_sync<T, K, B>(
+pub(crate) fn get_range_into_sync<T, Q, B>(
     table: &T,
-    key: &K,
+    key: &Q,
     offset: usize,
     dst: &mut [u8],
 ) -> Result<bool, OutOfBounds>
 where
-    T: MapBackend<K, B> + ?Sized,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: ?Sized,
     B: Backend + 'static,
 {
     match table.lookup_read(key) {
@@ -1247,15 +1410,15 @@ where
     }
 }
 
-pub(crate) async fn get_range_into_async<T, K, B>(
+pub(crate) async fn get_range_into_async<T, Q, B>(
     table: &T,
-    key: &K,
+    key: &Q,
     offset: usize,
     dst: &mut [u8],
 ) -> Result<bool, OutOfBounds>
 where
-    T: MapBackend<K, B> + ?Sized,
-    K: Sync,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: Sync + ?Sized,
     B: Backend + 'static,
 {
     match table.lookup_read(key) {
@@ -1273,13 +1436,14 @@ where
     }
 }
 
-pub(crate) fn get_range_sync<T, K, B, Rg>(
+pub(crate) fn get_range_sync<T, Q, B, Rg>(
     table: &T,
-    key: &K,
+    key: &Q,
     range: Rg,
 ) -> Result<Option<Vec<u8>>, OutOfBounds>
 where
-    T: MapBackend<K, B> + ?Sized,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: ?Sized,
     B: Backend + 'static,
     Rg: RangeBounds<usize>,
 {
@@ -1302,14 +1466,14 @@ where
     }
 }
 
-pub(crate) async fn get_range_async<T, K, B, Rg>(
+pub(crate) async fn get_range_async<T, Q, B, Rg>(
     table: &T,
-    key: &K,
+    key: &Q,
     range: Rg,
 ) -> Result<Option<Vec<u8>>, OutOfBounds>
 where
-    T: MapBackend<K, B> + ?Sized,
-    K: Sync,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: Sync + ?Sized,
     B: Backend + 'static,
     Rg: RangeBounds<usize> + Send,
 {
@@ -1332,9 +1496,10 @@ where
     }
 }
 
-pub(crate) fn get_sync<T, K, B>(table: &T, key: &K) -> Option<Vec<u8>>
+pub(crate) fn get_sync<T, Q, B>(table: &T, key: &Q) -> Option<Vec<u8>>
 where
-    T: MapBackend<K, B> + ?Sized,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: ?Sized,
     B: Backend + 'static,
 {
     match table.lookup_read(key) {
@@ -1351,10 +1516,10 @@ where
     }
 }
 
-pub(crate) async fn get_async<T, K, B>(table: &T, key: &K) -> Option<Vec<u8>>
+pub(crate) async fn get_async<T, Q, B>(table: &T, key: &Q) -> Option<Vec<u8>>
 where
-    T: MapBackend<K, B> + ?Sized,
-    K: Sync,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: Sync + ?Sized,
     B: Backend + 'static,
 {
     match table.lookup_read(key) {
@@ -1371,9 +1536,10 @@ where
     }
 }
 
-pub(crate) fn get_into_sync<T, K, B>(table: &T, key: &K, dst: &mut Vec<u8>) -> bool
+pub(crate) fn get_into_sync<T, Q, B>(table: &T, key: &Q, dst: &mut Vec<u8>) -> bool
 where
-    T: MapBackend<K, B> + ?Sized,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: ?Sized,
     B: Backend + 'static,
 {
     dst.clear();
@@ -1395,10 +1561,10 @@ where
     }
 }
 
-pub(crate) async fn get_into_async<T, K, B>(table: &T, key: &K, dst: &mut Vec<u8>) -> bool
+pub(crate) async fn get_into_async<T, Q, B>(table: &T, key: &Q, dst: &mut Vec<u8>) -> bool
 where
-    T: MapBackend<K, B> + ?Sized,
-    K: Sync,
+    T: MapBackend<Q, B> + ?Sized,
+    Q: Sync + ?Sized,
     B: Backend + 'static,
 {
     dst.clear();

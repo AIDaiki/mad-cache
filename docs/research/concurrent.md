@@ -1,8 +1,9 @@
 # Concurrent Cache Design Research
 
-Research behind decisions D17–D20 in [../ideas.md](../ideas.md), conducted on
+Research behind decisions D17–D22 in [../ideas.md](../ideas.md), conducted on
 2026-12-29 to design a multithreading- and async-aware interface for
-`mad-cache`.
+`mad-cache`. The analysis of dependency cycles between keys (D21) and the
+range reads (D22) were added on 2026-12-31.
 
 ## Problem constraints
 
@@ -36,6 +37,10 @@ All concurrent caches enforce one invariant:
 Evicted or replaced storage handles are collected under the metadata lock and
 dropped only after releasing all locks so kernel `munmap` / TLB shootdowns
 never extend critical sections.
+
+Key and hasher code (`Hash`, `Eq`, `Ord`, `Borrow`, `ToOwned`, `Clone`,
+`Drop`, and `BuildHasher`) does run under these locks, as in any map, and
+must not use the cache.
 
 ## Two-phase storage and three-callback protocol
 
@@ -100,6 +105,58 @@ async waiter future is cancelled even after being woken into `Consuming`, its
 `Drop` releases its holder count and triggers sealing if it was the last
 holder, preventing leaked pins or hung entries.
 
+### Dependency cycles between keys
+
+The lock discipline removes the deadlocks that cache locks would cause: a
+callback can use the same cache because no lock is held around it. It does
+not make every use of the cache deadlock-free, because single-flight
+coalescing is itself a wait.
+
+Only two of the states above make a caller wait:
+
+* `Producing`: single-flight callers (`get_or_*` and `get_range_into_or_*`)
+  wait until the producer's `produce` returns or fails. `produce` is user
+  code and can take arbitrarily long.
+* `Sealing`: callers wait for the sentinel scan, the OS advisory call, and a
+  metadata update. No callback runs, so this wait is short and bounded.
+
+`Consuming`, `Sealed`, and discardable entries are served at once. The
+non-producing reads (`get`, `get_into`, `get_range`, and `get_range_into`)
+treat `Producing` as a miss instead of waiting.
+
+A caller that waits in `Producing` while it is itself inside `produce` for
+another key adds an edge to a wait-for graph between keys. A cycle in that
+graph never resolves:
+
+* `produce` for `A` requests `A`. The nested call finds `A` in `Producing`
+  and waits for the very `produce` it runs in.
+* `produce` for `X` requests `Y` while another thread's `produce` for `Y`
+  requests `X`. Each nested call waits for the other thread's `produce`.
+
+Sync callers block on the `Condvar` forever and async callers are never
+woken. Mixed cycles behave the same way, since both kinds of callers share
+`ActiveEntry`. Every other caller waiting for one of those keys is stuck
+with them. Dropping a future that takes part in the cycle marks its flight
+`Failed`, which wakes the waiters and lets one of them produce the key
+itself. A cycle of blocked threads has no such way out.
+
+Once `produce` returns, the entry is `Consuming` and nobody waits for it any
+more. `use_data` can therefore request its own key again.
+
+The same wait explains two hazards in async code. A producing future keeps
+its key in `Producing` until it completes or is dropped, so waiters make no
+progress while nobody polls it. A blocking `SyncCache` call inside an async
+task blocks the executor thread while it waits, which deadlocks if the
+producer needs that thread. `asynchronous::View` exposes only `AsyncCache` so
+that async code cannot block by accident.
+
+**Decision (D21):** Document dependency cycles instead of detecting them.
+Detection would need a wait-for graph spanning threads and async tasks,
+maintained on every wait. The workloads this cache targets have naturally
+acyclic dependencies (file -> archive -> disk image -> download), and callers
+that only want to look at a key without depending on it have the
+non-producing reads.
+
 ## Unified sync+async vs. three separate implementations
 
 We evaluated splitting into three implementations (`sync`-only, `async`-only,
@@ -129,9 +186,13 @@ Generic libraries using `bisync2`, `maybe-async`, `maybe-async-cfg2`, or
 
 * Expose two sibling traits with **identical method names and mirror
   signatures** (modulo `async`/`.await` and `+ Send` futures):
-  * `concurrent::SyncCache<K>` (also exported as `concurrent::blocking::Cache`)
-  * `concurrent::AsyncCache<K>` (also exported as
+  * `concurrent::SyncCache<Q>` (also exported as `concurrent::blocking::Cache`)
+  * `concurrent::AsyncCache<Q>` (also exported as
     `concurrent::asynchronous::Cache`)
+
+  `Q` is the type that the methods borrow the key as, and a cache implements
+  both traits for every borrowed form of its key
+  ([borrowed-keys.md](borrowed-keys.md)).
 * Concrete cache types do **not** define conflicting inherent methods of the
   same names (which in Rust would shadow the trait methods on concrete types).
   Instead, callers either import one sibling trait or call `.blocking()` /
@@ -149,19 +210,62 @@ Generic libraries using `bisync2`, `maybe-async`, `maybe-async-cfg2`, or
 All simpler cache-fill helpers are implemented as default methods on both
 sibling traits directly in terms of `get_or_try_insert_with_buf`:
 
-* `get_or_try_insert(key, produce, use_data)` — uses a default `Vec<u8>`
+* `get_or_try_insert(&key, produce, use_data)` — uses a default `Vec<u8>`
   copy buffer, returning `Result<R, E>`.
-* `get_or_insert(key, produce, use_data)` — infallible consumer with an
+* `get_or_insert(&key, produce, use_data)` — infallible consumer with an
   `io::Result` producer and default `Vec<u8>` copy buffer.
-* `get_or_try_fetch_with_buf(key, produce, alloc_buf)` — returns
+* `get_or_try_fetch_with_buf(&key, produce, alloc_buf)` — returns
   `Result<CachedSlice<Buf>, AccessError<E>>` directly without a consumer
   callback.
-* `get_or_try_fetch(key, produce)` / `get_or_fetch(key, produce)` — 1-callback
-  helpers returning `CachedSlice` (`Vec<u8>` copy buffer on discardable hits,
-  zero copy on pinned hits).
+* `get_or_try_fetch(&key, produce)` / `get_or_fetch(&key, produce)` —
+  1-callback helpers returning `CachedSlice` (`Vec<u8>` copy buffer on
+  discardable hits, zero copy on pinned hits).
 * Direct non-producing reads (`get`, `get_into`, `get_range`, `get_range_into`)
   and direct writes (`insert`, `insert_pinned`, `try_insert_with`) mirror the
   single-threaded caches while keeping all data movement outside locks.
+
+## Range reads with production on a miss
+
+The three-callback protocol always works on a whole entry. That is the right
+shape for a consumer that needs all of it, such as unpacking a downloaded
+archive, and it costs nothing while the entry is pinned. On a hit in
+discardable memory it is expensive: discardable pages are never lent out as a
+slice, so `alloc_buf` must provide room for the whole entry and the cache
+copies and verifies every page of it.
+
+The workload this cache targets often needs far less. Installing one
+10–100 KiB file out of a solid archive that unpacks to 10–100 MiB would copy
+the whole unpacked stream to use a thousandth of it. The single-threaded
+caches avoid this with `get_range_into`, which touches only the pages of the
+requested range (D6). The concurrent caches have the same non-producing
+`get_range_into`, but pairing it with a separate insert on a miss gives up
+single-flight coalescing: every thread that misses unpacks the archive
+itself.
+
+**Decision (D22):** Add `get_range_into_or_try_insert(&key, offset, dst,
+produce)` to both sibling traits, with an `io::Result` variant
+`get_range_into_or_insert`:
+
+* On a hit in discardable memory, copy `slice[offset..offset + dst.len()]`
+  into `dst` and verify only the pages of that range. Other pages of the
+  entry may be gone without anyone noticing or caring.
+* On a miss, or when a page of the range was reclaimed (the entry is then
+  dropped), join the single flight for the key: one caller runs `produce`
+  for the whole slice, and it and every waiter copy their ranges from the
+  pinned mapping before the last of them seals it.
+* A range that exceeds the slice is `RangeError::OutOfBounds`. A slice that
+  this call produced stays cached. The `io::Result` variant reports it as
+  `UnexpectedEof`, like `read_exact_at` past the end of a file.
+* The key is borrowed, as in `get_range_into`. These reads are mostly hits,
+  and a hit should not have to build or clone an owned key (a `String`, say)
+  just to drop it again. Only a miss clones the key, to store it.
+
+The range reads share `ActiveEntry` with the three-callback methods, so a
+range read can wait for a flight that a callback-based caller started and the
+other way round. They are a second driver over the same engine
+(`run_range_sync` and `run_range_async`) rather than a helper over
+`get_or_try_insert_with_buf`, whose `alloc_buf(len)` contract cannot express
+a partial copy.
 
 ## `DashMap` integration and lock ordering
 

@@ -19,14 +19,23 @@
 //!   using [`mad_cache::concurrent::AsyncCache`].
 //! * CPU-bound extraction runs synchronously on worker threads using
 //!   [`mad_cache::concurrent::SyncCache`], resolving nested keys recursively
-//!   inside the **same** cache without deadlocking:
+//!   inside the **same** cache:
 //!   `target file` -> `CAB archive` -> `unpacked floppy image` -> `7z download`.
+//!   These dependencies only go one way, so no `produce` callback ever waits
+//!   for its own key, which would deadlock.
 //! * Single-flight coalescing ensures each floppy `.7z`, floppy image, and
 //!   `.CAB` is produced once while concurrent waiters share the temporarily
 //!   non-discardable OS mapping with zero extra buffer allocation; the last
 //!   consumer transitions it into OS-discardable memory outside all locks.
-//! * Subsequent hits on already-discardable entries reuse a per-thread scratch
-//!   buffer via the third callback (`alloc_buf`) of `get_or_try_insert_with_buf`.
+//! * Each step uses the kind of access that fits it:
+//!   * Unpacking a `.7z` needs the whole archive, so it goes through the
+//!     three callbacks of `get_or_try_insert_with_buf`. The archive is read in
+//!     place while the download is still pinned, and copied into a reusable
+//!     per-thread scratch buffer (`alloc_buf`) once it is discardable.
+//!   * A packed CAB is a small part of a floppy image, and a file is a small
+//!     part of the solid stream that a CAB unpacks to. Both are taken out with
+//!     `get_range_into_or_insert`, which on a hit copies and verifies only the
+//!     pages of the requested range instead of the whole entry.
 //!
 //! Run with default features (`concurrent::HashCache`) or with `--features
 //! dashmap` (`concurrent::DashCache`):
@@ -50,8 +59,17 @@ use std::time::Duration;
 use mad_cache::concurrent::DashCache;
 #[cfg(not(feature = "dashmap"))]
 use mad_cache::concurrent::HashCache;
-use mad_cache::concurrent::{AccessError, asynchronous, blocking};
+use mad_cache::concurrent::{AccessError, Allocator, PinnedBuf, asynchronous, blocking};
 use mad_cache::{Limits, Policy};
+
+/// Size of a floppy `.7z` archive and of the image it unpacks to.
+const FLOPPY_LEN: usize = 64 * 1024;
+/// Size of a packed CAB inside a floppy image.
+const CAB_PACKED_LEN: usize = 16 * 1024;
+/// Size of the solid stream that a CAB unpacks to.
+const CAB_UNPACKED_LEN: usize = 256 * 1024;
+/// Size of every file in a CAB.
+const FILE_LEN: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ArchiveKey {
@@ -59,7 +77,7 @@ enum ArchiveKey {
     Floppy7z(u8),
     /// Unpacked floppy image produced synchronously on CPU workers.
     FloppyImg(u8),
-    /// CAB archive extracted from a floppy image.
+    /// Solid stream unpacked from a CAB archive found in a floppy image.
     Cab { disk: u8, name: &'static str },
 }
 
@@ -67,7 +85,11 @@ enum ArchiveKey {
 struct RecipeEntry {
     disk: u8,
     cab: &'static str,
+    /// Offset of the packed CAB in the floppy image.
+    cab_offset: usize,
     file: &'static str,
+    /// Offset of the file in the unpacked CAB stream.
+    file_offset: usize,
     target_path: &'static str,
 }
 
@@ -75,37 +97,51 @@ const RECIPES: &[RecipeEntry] = &[
     RecipeEntry {
         disk: 1,
         cab: "WIN95_01.CAB",
+        cab_offset: 4096,
         file: "KERNEL32.DLL",
+        file_offset: 8 * 1024,
         target_path: "WINDOWS/SYSTEM/KERNEL32.DLL",
     },
     RecipeEntry {
         disk: 1,
         cab: "WIN95_01.CAB",
+        cab_offset: 4096,
         file: "GDI32.DLL",
+        file_offset: 200 * 1024,
         target_path: "WINDOWS/SYSTEM/GDI32.DLL",
     },
     RecipeEntry {
         disk: 1,
         cab: "WIN95_02.CAB",
+        cab_offset: 4096 + CAB_PACKED_LEN,
         file: "USER32.DLL",
+        // The last file of the stream: everything before it must be unpacked
+        // to reach it, but only its own pages are copied out.
+        file_offset: CAB_UNPACKED_LEN - FILE_LEN,
         target_path: "WINDOWS/SYSTEM/USER32.DLL",
     },
     RecipeEntry {
         disk: 2,
         cab: "WIN95_03.CAB",
+        cab_offset: 4096,
         file: "EXPLORER.EXE",
+        file_offset: 100 * 1024,
         target_path: "WINDOWS/EXPLORER.EXE",
     },
     RecipeEntry {
         disk: 2,
         cab: "WIN95_03.CAB",
+        cab_offset: 4096,
         file: "NOTEPAD.EXE",
+        file_offset: CAB_UNPACKED_LEN - FILE_LEN,
         target_path: "WINDOWS/NOTEPAD.EXE",
     },
     RecipeEntry {
         disk: 2,
         cab: "WIN95_04.CAB",
+        cab_offset: 4096 + CAB_PACKED_LEN,
         file: "CALC.EXE",
+        file_offset: 0,
         target_path: "WINDOWS/CALC.EXE",
     },
 ];
@@ -171,8 +207,12 @@ struct Counters {
     downloads: AtomicUsize,
     seven_zip_unpacks: AtomicUsize,
     cab_extractions: AtomicUsize,
+    /// Whole `.7z` archives read in place from a pinned mapping.
     pinned_reads: AtomicUsize,
+    /// Whole `.7z` archives copied out of discardable memory.
     copied_reads: AtomicUsize,
+    /// Bytes copied out by range reads.
+    range_bytes: AtomicUsize,
 }
 
 impl Counters {
@@ -183,30 +223,35 @@ impl Counters {
             cab_extractions: AtomicUsize::new(0),
             pinned_reads: AtomicUsize::new(0),
             copied_reads: AtomicUsize::new(0),
+            range_bytes: AtomicUsize::new(0),
         }
     }
 }
 
 /// Deterministic synthetic payload representing a compressed 7z floppy archive.
 fn synthetic_7z(disk: u8) -> Vec<u8> {
-    let mut out = vec![0u8; 64 * 1024];
+    let mut out = vec![0u8; FLOPPY_LEN];
     for (i, b) in out.iter_mut().enumerate() {
-        *b = disk.wrapping_mul(31).wrapping_add((i % 251) as u8) ^ 0xA5;
+        *b = floppy_image_byte(disk, i) ^ 0xA5;
     }
     out
 }
 
-/// Expected file payload derived deterministically from `(disk, cab, file)`.
-fn expected_file_bytes(disk: u8, cab: &str, file: &str) -> Vec<u8> {
-    let seed = cab
-        .bytes()
-        .chain(file.bytes())
-        .fold(disk, |acc, b| acc.wrapping_mul(33).wrapping_add(b));
-    let mut out = vec![0u8; 4096];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = seed.wrapping_add((i % 239) as u8);
-    }
-    out
+/// Byte `i` of the floppy image that `synthetic_7z(disk)` unpacks to.
+fn floppy_image_byte(disk: u8, i: usize) -> u8 {
+    disk.wrapping_mul(31).wrapping_add((i % 251) as u8)
+}
+
+/// Byte `p` of the solid stream that a packed CAB unpacks to.
+fn cab_stream_byte(packed: impl Fn(usize) -> u8, p: usize) -> u8 {
+    packed(p % CAB_PACKED_LEN).wrapping_add((p / CAB_PACKED_LEN) as u8)
+}
+
+/// Expected file payload, computed without the cache.
+fn expected_file_bytes(entry: RecipeEntry) -> Vec<u8> {
+    (entry.file_offset..entry.file_offset + FILE_LEN)
+        .map(|p| cab_stream_byte(|q| floppy_image_byte(entry.disk, entry.cab_offset + q), p))
+        .collect()
 }
 
 /// Asynchronous downloader populating `ArchiveKey::Floppy7z(disk)`.
@@ -217,7 +262,7 @@ async fn download_floppy_7z<C: asynchronous::Cache<ArchiveKey>>(
 ) -> io::Result<usize> {
     cache
         .get_or_try_insert(
-            ArchiveKey::Floppy7z(disk),
+            &ArchiveKey::Floppy7z(disk),
             |alloc| async move {
                 counters.downloads.fetch_add(1, Ordering::SeqCst);
                 // Simulate async network latency across an `.await` point.
@@ -233,69 +278,40 @@ async fn download_floppy_7z<C: asynchronous::Cache<ArchiveKey>>(
         .await
 }
 
-/// Synchronous CPU-bound helper that recursively resolves `Floppy7z(disk)` ->
-/// `FloppyImg(disk)` -> `Cab { disk, name }` inside the same cache.
-fn extract_file_sync<C: blocking::Cache<ArchiveKey>>(
+/// Unpacks a floppy image from its `.7z` archive, as the `produce` callback of
+/// `ArchiveKey::FloppyImg`.
+///
+/// Unpacking needs the whole archive, so this is a job for the three
+/// callbacks: `use_data` reads the archive in place while it is still pinned,
+/// and `alloc_buf` lends `scratch` only if it is already discardable.
+fn unpack_floppy_image<C: blocking::Cache<ArchiveKey>>(
     cache: &C,
-    entry: RecipeEntry,
+    disk: u8,
+    alloc: Allocator<C::Backend>,
     scratch: &mut Vec<u8>,
     counters: &Counters,
-) -> io::Result<Vec<u8>> {
-    // Use the 3-callback API so hits on already-discardable CABs reuse
-    // `scratch` without allocating, while pinned hits skip `alloc_buf`.
+) -> io::Result<PinnedBuf<C::Backend>> {
+    counters.seven_zip_unpacks.fetch_add(1, Ordering::SeqCst);
     cache
         .get_or_try_insert_with_buf(
-            ArchiveKey::Cab {
-                disk: entry.disk,
-                name: entry.cab,
-            },
+            &ArchiveKey::Floppy7z(disk),
+            // Runs only if nobody has started the download yet. If the async
+            // downloader is in flight, this worker waits for it instead.
             |alloc| {
-                counters.cab_extractions.fetch_add(1, Ordering::SeqCst);
-                // Recursively fetch the unpacked floppy image from the SAME cache.
-                let floppy_tag = cache.get_or_try_insert(
-                    ArchiveKey::FloppyImg(entry.disk),
-                    |alloc| {
-                        counters.seven_zip_unpacks.fetch_add(1, Ordering::SeqCst);
-                        // Recursively fetch the async-downloaded `.7z` archive!
-                        // If the async downloader is still in flight, this sync
-                        // worker waits on it cleanly without spinning.
-                        let archive =
-                            cache.get_or_try_fetch(ArchiveKey::Floppy7z(entry.disk), |alloc| {
-                                counters.downloads.fetch_add(1, Ordering::SeqCst);
-                                alloc.from_slice(&synthetic_7z(entry.disk))
-                            })?;
-                        let mut img = alloc.alloc(archive.len())?;
-                        for (dst, &src) in img.iter_mut().zip(archive.iter()) {
-                            *dst = src ^ 0xA5;
-                        }
-                        Ok::<_, io::Error>(img)
-                    },
-                    |img| {
-                        if img.is_pinned() {
-                            counters.pinned_reads.fetch_add(1, Ordering::SeqCst);
-                        } else {
-                            counters.copied_reads.fetch_add(1, Ordering::SeqCst);
-                        }
-                        Ok::<_, io::Error>(img[0])
-                    },
-                )?;
-
-                // Produce a synthetic CAB slice tagged with `floppy_tag`.
-                let mut cab = alloc.alloc(16 * 1024)?;
-                cab[0] = floppy_tag;
-                for (i, b) in cab[1..].iter_mut().enumerate() {
-                    *b = entry.cab.as_bytes()[i % entry.cab.len()];
-                }
-                Ok::<_, io::Error>(cab)
+                counters.downloads.fetch_add(1, Ordering::SeqCst);
+                alloc.from_slice(&synthetic_7z(disk))
             },
-            |cab_slice| {
-                if cab_slice.is_pinned() {
+            |archive| {
+                if archive.is_pinned() {
                     counters.pinned_reads.fetch_add(1, Ordering::SeqCst);
                 } else {
                     counters.copied_reads.fetch_add(1, Ordering::SeqCst);
                 }
-                assert_eq!(cab_slice[0], entry.disk.wrapping_mul(31));
-                Ok::<_, io::Error>(expected_file_bytes(entry.disk, entry.cab, entry.file))
+                let mut img = alloc.alloc(archive.len())?;
+                for (dst, &src) in img.iter_mut().zip(archive.iter()) {
+                    *dst = src ^ 0xA5;
+                }
+                Ok(img)
             },
             |needed| {
                 scratch.resize(needed, 0);
@@ -308,6 +324,64 @@ fn extract_file_sync<C: blocking::Cache<ArchiveKey>>(
                 "scratch buffer too small: needed {needed}, got {actual}"
             )),
         })
+}
+
+/// Unpacks the solid stream of a CAB, as the `produce` callback of
+/// `ArchiveKey::Cab`.
+///
+/// The packed CAB is a small part of the floppy image, so a range read takes
+/// just that part out of the image, unpacking the image first if needed.
+fn unpack_cab<C: blocking::Cache<ArchiveKey>>(
+    cache: &C,
+    entry: RecipeEntry,
+    alloc: Allocator<C::Backend>,
+    scratch: &mut Vec<u8>,
+    counters: &Counters,
+) -> io::Result<PinnedBuf<C::Backend>> {
+    counters.cab_extractions.fetch_add(1, Ordering::SeqCst);
+    let mut packed = vec![0u8; CAB_PACKED_LEN];
+    cache.get_range_into_or_insert(
+        &ArchiveKey::FloppyImg(entry.disk),
+        entry.cab_offset,
+        &mut packed,
+        |alloc| unpack_floppy_image(cache, entry.disk, alloc, scratch, counters),
+    )?;
+    counters
+        .range_bytes
+        .fetch_add(packed.len(), Ordering::SeqCst);
+
+    let mut stream = alloc.alloc(CAB_UNPACKED_LEN)?;
+    for (p, byte) in stream.iter_mut().enumerate() {
+        *byte = cab_stream_byte(|q| packed[q], p);
+    }
+    Ok(stream)
+}
+
+/// Synchronous CPU-bound helper that copies one file out of its CAB,
+/// recursively resolving `Cab { disk, name }` -> `FloppyImg(disk)` ->
+/// `Floppy7z(disk)` inside the same cache for whatever is not cached yet.
+///
+/// The CAB is a solid archive: reaching a file means unpacking everything
+/// before it. The range read does that at most once for all the files of the
+/// CAB, and then copies and verifies only the pages of each file.
+fn extract_file_sync<C: blocking::Cache<ArchiveKey>>(
+    cache: &C,
+    entry: RecipeEntry,
+    scratch: &mut Vec<u8>,
+    counters: &Counters,
+) -> io::Result<Vec<u8>> {
+    let mut file = vec![0u8; FILE_LEN];
+    cache.get_range_into_or_insert(
+        &ArchiveKey::Cab {
+            disk: entry.disk,
+            name: entry.cab,
+        },
+        entry.file_offset,
+        &mut file,
+        |alloc| unpack_cab(cache, entry, alloc, scratch, counters),
+    )?;
+    counters.range_bytes.fetch_add(file.len(), Ordering::SeqCst);
+    Ok(file)
 }
 
 fn main() -> io::Result<()> {
@@ -340,39 +414,39 @@ fn main() -> io::Result<()> {
             worker_handles.push(s.spawn(move || {
                 let mut scratch = Vec::new();
                 let bytes = extract_file_sync(&c.blocking(), recipe, &mut scratch, &cnt)?;
-                assert_eq!(
-                    bytes,
-                    expected_file_bytes(recipe.disk, recipe.cab, recipe.file)
-                );
-                Ok::<_, io::Error>((recipe.target_path, bytes.len()))
+                assert_eq!(bytes, expected_file_bytes(recipe));
+                Ok::<_, io::Error>((recipe, bytes.len()))
             }));
         }
 
         for h in download_handles {
             let len = h.join().expect("downloader thread panicked")?;
-            assert_eq!(len, 64 * 1024);
+            assert_eq!(len, FLOPPY_LEN);
         }
         for h in worker_handles {
-            let (path, len) = h.join().expect("worker thread panicked")?;
-            println!("extracted {path} ({len} bytes)");
+            let (recipe, len) = h.join().expect("worker thread panicked")?;
+            println!(
+                "extracted {} ({len} bytes) from {} on disk {} to {}",
+                recipe.file, recipe.cab, recipe.disk, recipe.target_path
+            );
         }
         Ok(())
     })?;
 
-    // Run a second pass synchronously to demonstrate discardable hits reusing
-    // the caller's scratch buffer via the 3rd callback.
-    let mut scratch = Vec::with_capacity(16 * 1024);
+    // Run a second pass synchronously. Every CAB is in discardable memory by
+    // now, so each read copies and verifies only the pages of one file.
+    let before_second_pass = counters.range_bytes.load(Ordering::SeqCst);
+    let mut scratch = Vec::new();
     for &recipe in RECIPES {
         let bytes = extract_file_sync(&cache.blocking(), recipe, &mut scratch, &counters)?;
-        assert_eq!(
-            bytes,
-            expected_file_bytes(recipe.disk, recipe.cab, recipe.file)
-        );
+        assert_eq!(bytes, expected_file_bytes(recipe));
     }
+    let second_pass_bytes = counters.range_bytes.load(Ordering::SeqCst) - before_second_pass;
 
     assert_eq!(counters.downloads.load(Ordering::SeqCst), 2);
     assert_eq!(counters.seven_zip_unpacks.load(Ordering::SeqCst), 2);
     assert_eq!(counters.cab_extractions.load(Ordering::SeqCst), 4);
+    assert_eq!(second_pass_bytes, RECIPES.len() * FILE_LEN);
 
     println!(
         "\n[{kind}] cached entries: {}, logical: {} KiB, mapped: {} KiB",
@@ -387,9 +461,15 @@ fn main() -> io::Result<()> {
         counters.cab_extractions.load(Ordering::SeqCst),
     );
     println!(
-        "reads: {} zero-copy pinned, {} verified discardable copies",
+        "whole 7z reads: {} zero-copy pinned, {} verified discardable copies",
         counters.pinned_reads.load(Ordering::SeqCst),
         counters.copied_reads.load(Ordering::SeqCst),
+    );
+    println!(
+        "range reads: {} KiB in total; the second pass copied {} KiB out of {} KiB of cached CABs",
+        counters.range_bytes.load(Ordering::SeqCst) / 1024,
+        second_pass_bytes / 1024,
+        4 * CAB_UNPACKED_LEN / 1024,
     );
 
     Ok(())

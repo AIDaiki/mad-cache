@@ -308,7 +308,7 @@ fn main() {
     for i in 0..total_chunks as u64 {
         stamp_chunk(&mut staging, i);
         let t0 = Instant::now();
-        match cache.insert(i, &staging) {
+        match cache.insert(&i, &staging) {
             Ok(true) => {
                 let dt = t0.elapsed();
                 max_insert_dur = max_insert_dur.max(dt);

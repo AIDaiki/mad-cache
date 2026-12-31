@@ -189,18 +189,19 @@ planned in [plan.md](plan.md).
   entry seals into discardable memory, leaving zero steady-state wait
   overhead while supporting mixed sync+async workloads on one shared cache.
 * **D19.** Expose the concurrent cache through a three-callback single-flight
-  core (`get_or_try_insert_with_buf(key, produce, use_data, alloc_buf)`) with
+  core (`get_or_try_insert_with_buf(&key, produce, use_data, alloc_buf)`) with
   simpler convenience methods (`get_or_try_insert`, `get_or_insert`,
   `get_or_try_fetch_with_buf`, `get_or_try_fetch`, `get_or_fetch`, plus
   direct read/write methods) layered on top
   ([research/concurrent.md](research/concurrent.md)). No cache, eviction, or
   shard lock is ever held across user callbacks, data copies, OS mapping
-  calls, or waits, making recursive callbacks deadlock-free. Producer and
+  calls, or waits, so callbacks can use the same cache without deadlocking on
+  a cache lock (D21 covers the waits that can still deadlock). Producer and
   waiters share the pinned `mmap` directly via `CachedSlice` without calling
   `alloc_buf`, and the last consumer seals it into discardable memory.
 * **D20.** Provide two sibling traits with identical method names and mirror
-  signatures — `concurrent::SyncCache<K>` (`blocking::Cache`) and
-  `concurrent::AsyncCache<K>` (`asynchronous::Cache`) — so callers can write
+  signatures — `concurrent::SyncCache` (`blocking::Cache`) and
+  `concurrent::AsyncCache` (`asynchronous::Cache`) — so callers can write
   sync/async-generic code with `bisync2`, `async-generic`, `maybe-async`, and
   `maybe-async-cfg2`, plus `.blocking()` and `.asynchronous()` zero-cost
   views on concrete caches to avoid inherent method shadowing and enforce
@@ -208,6 +209,60 @@ planned in [plan.md](plan.md).
   `DashCache` uses zero global locks under `Policy::NoEviction` and a strict
   `evictor_mutex -> DashMap shard` lock hierarchy with generation IDs under
   bounded policies.
+* **D21.** Document dependency cycles between keys instead of detecting them
+  ([research/concurrent.md](research/concurrent.md)). Single-flight makes a
+  `get_or_*` or `get_range_into_or_*` caller wait while another caller's
+  `produce` for the same key runs, so a `produce` that waits, directly or
+  through other keys, for its own key never returns: on one thread (`A`
+  requests `A`) or across threads (`X` requests `Y` while `Y` requests `X`).
+  Detection would need a wait-for graph spanning threads and async tasks,
+  maintained on every wait, so keeping key dependencies acyclic is left to
+  the caller. Only a running `produce` makes other callers wait:
+  non-producing reads report a miss instead, `use_data` and `alloc_buf` run
+  once the data is available, and a failed, panicking, or cancelled `produce`
+  wakes its waiters.
+* **D22.** Add single-flight range reads (`get_range_into_or_try_insert` and
+  `get_range_into_or_insert` on both sibling traits) next to the
+  three-callback core ([research/concurrent.md](research/concurrent.md)). The
+  callbacks of D19 hand `use_data` a whole entry, and since discardable
+  memory is never lent out as a slice, a hit has to copy all of it. That
+  gives up D6 in the case this cache is built for: taking one small file out
+  of a large unpacked solid archive. A range read copies and verifies only
+  the pages of the requested range on a hit. On a miss, or when a page of the
+  range was reclaimed, it joins the same single flight as D19 and copies the
+  range from the pinned mapping. It is a second entry point into the engine
+  rather than a helper over the three callbacks, which cannot express a
+  partial copy. The key is borrowed, as in `get_range_into`, so that a hit
+  clones nothing.
+
+### API conventions
+
+* **D23.** From `0.2.0` on, every method that takes a key borrows it
+  ([research/borrowed-keys.md](research/borrowed-keys.md)). Through `0.1.2`
+  only pure lookups and the range reads of D22 did, while `insert*` and the
+  single-flight `get_or_*` methods took `K` by value, so a `get_or_*` hit,
+  the common case for a cache, needed an owned key only to drop it. Now a
+  method never takes a key away from its caller, and the cache makes its own
+  copy of the key when it stores an entry. Inherent methods take `&Q` with
+  `K: Borrow<Q>`, plus `Q: ToOwned<Owned = K>` where the key may be stored,
+  so that `cache.insert("name", data)` works for `String` keys. The byte
+  caches store the old key again when they replace an entry. A trait method
+  cannot take `&Q` in this way, because the bounds on `Q` differ between hash
+  and ordered maps, so the sibling traits name the borrowed form in their
+  type parameter (D24). A caller that could have given its key away pays for
+  one key copy per stored entry, next to mapping and filling that entry.
+* **D24.** The sibling traits accept the key in any borrowed form as well
+  ([research/borrowed-keys.md](research/borrowed-keys.md), API-2). Their type
+  parameter becomes the type that the methods borrow as the key, and it may
+  be unsized: a cache keyed by `K` implements `KeyedCache<Q>`,
+  `SyncCache<Q>`, and `AsyncCache<Q>` for every `Q` with `K: Borrow<Q>` and
+  `Q: ToOwned<Owned = K>`, `K` included. `C: SyncCache<String>` keeps its
+  meaning, `C: SyncCache<str>` asks for `&str` keys, and the bounds on `Q`,
+  which differ between hash and ordered maps, stay in the implementations.
+  Methods that take no key would leave `Q` undetermined, so
+  `ConcurrentCache` keeps only those and loses its type parameter, and the
+  per-key methods that never wait move to `KeyedCache<Q>`, the new common
+  supertrait of the sibling traits.
 
 ## Open questions
 
@@ -223,6 +278,15 @@ planned in [plan.md](plan.md).
 
 * **API-1. Optional typed-value wrappers (0.1.1).** `typed::HashCache` and
   `typed::BTreeCache` support sized values, slices, and slice DSTs (D16).
+* **API-2. Borrowed forms of the key in the sibling traits (0.2.0).**
+  `KeyedCache<Q>`, `SyncCache<Q>`, and `AsyncCache<Q>` take the key as `&Q`,
+  so a cache keyed by `String` is queried through them with a `&str` (D24).
+  Implemented in "Look up entries by borrowed key forms in the concurrent
+  engine" (If9653697e9e389d5c37bbba7c9005162408bbf464c5339768af580f7c856f71a),
+  "Split the keyed methods of ConcurrentCache into KeyedCache"
+  (Ibf1612d5bfd262f62cdfdfb495425782a7afe1c98ec6522edbbcb67bbff12aaf), and
+  "Accept borrowed key forms in the sibling cache traits"
+  (If0f4c5e8e78cc8a170af87fadd186f4b754bd1646cbf6f1de0880759eb4f5a1b).
 * **OS-1. macOS discardable-memory backends.** Implemented `macos::madvise`
   (`MADV_FREE_REUSABLE`) and `macos::mach` (`mach_vm_purgable_control`) in
   "Add macOS madvise and Mach purgeable backends"

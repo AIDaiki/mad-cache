@@ -104,6 +104,64 @@ documented in [ideas.md](ideas.md).
   update `README.md`, `CHANGELOG.md`, and `AGENTS.md`. Done: "Add recursive
   sync+async archive example and document concurrent caches"
   (I430c9cf3b8af673b7fe75d57f5574866ea3b3f098d629f63f74b1d5b5f5b1d3f).
+- [x] **3.8.** Add single-flight range reads (`get_range_into_or_try_insert`,
+  `get_range_into_or_insert`, and `RangeError`) to both sibling traits and
+  all concurrent caches, so that a hit copies and verifies only the pages of
+  the requested range (D22). Done: "Add single-flight range reads to
+  concurrent caches"
+  (I3efcfecb8f0039ccc9faed17fe3e35efe64118eecdab04c1f99ed4b13b34c57d).
+- [x] **3.9.** Take files and CAB archives out of their cached containers
+  with range reads in the recursive archive example (D22). Done: "Read files
+  by range in the recursive archive example"
+  (Iaf61af45afcc1073440010dc5cbc597e833cd0efebd053a727c5177341f3829b).
+
+## Phase 4: Borrowed keys (`0.2.0`)
+
+- [x] **4.1.** Document the decision to borrow the key in every method, the
+  research behind it (`docs/research/borrowed-keys.md`), and the Phase 4
+  plan (D23). Done: "Document borrowed keys for 0.2.0 and the Phase 4 plan"
+  (Id94ad47ad00ecc42ececea31d7d41c0d0b96a113cc21f350a722474a3464823a).
+- [x] **4.2.** Borrow the key (`&K`) in the single-flight methods of the
+  concurrent caches: `get_or_try_insert_with_buf` and the `get_or_*` helpers
+  of both sibling traits (D23). Done: "Borrow the key in the single-flight
+  methods of concurrent caches"
+  (I33c9f4ce4edb63328fe1ea77f1c57856a4c152492e302dec04861a9adee2bcbe).
+- [x] **4.3.** Borrow the key in `insert`, `insert_pinned`, and
+  `try_insert_with` of the concurrent caches: `&K` in the traits and `&Q` in
+  the inherent methods (D23). Done: "Borrow the key in the insert methods of
+  concurrent caches"
+  (Ibad7a84f4b27d18935b3b9a676e00f6534c5dbec9b0d81a350fd3e060cfb7b5d).
+- [x] **4.4.** Borrow the key (`&Q`) in `insert`, `insert_with`, and
+  `try_insert_with` of `HashCache` and `BTreeCache`, storing the old key
+  again when an entry is replaced (D23). Done: "Borrow the key in the insert
+  methods of HashCache and BTreeCache"
+  (Ic7b5f08c334e374a323c0198b53931fe046a4f30d6cc7a767bb89da1922a7314).
+- [x] **4.5.** Borrow the key (`&Q`) in `insert`, `insert_with`, and
+  `try_insert_with` of the `typed` caches (D23). Done: "Borrow the key in the
+  insert methods of typed caches"
+  (Ic036b4392a7822f3b93aa114b248711acafeaeb6a6564cc58067f1c88f1cf233).
+- [x] **4.6.** Release the breaking changes as `0.2.0`: crate version,
+  `CHANGELOG.md`, and `README.md`. Done: "Bump mad-cache to 0.2.0"
+  (I8c8ac4487cc097d04d2bf6042c05bfb3085299cf44dffefad3ca503878192b96).
+- [x] **4.7.** Document the decision to accept borrowed forms of the key in
+  the sibling traits, and the split of `ConcurrentCache` that it needs (D24,
+  API-2). Done: "Document borrowed key forms in the sibling traits"
+  (I954c61518fc05d60d3f71bc3a6102a81feff500363f264d6b78b075464967dba).
+- [x] **4.8.** Look entries up by any borrowed form of the key inside the
+  concurrent engine (`MapBackend` and the map adapters), with no change to
+  the public API (D24). Done: "Look up entries by borrowed key forms in the
+  concurrent engine"
+  (If9653697e9e389d5c37bbba7c9005162408bbf464c5339768af580f7c856f71a).
+- [x] **4.9.** Split `ConcurrentCache`: keep the operations that take no key
+  and drop its type parameter, and move `contains_key`, `slice_len`,
+  `remove`, `insert`, and `insert_pinned` to `KeyedCache`, the new common
+  supertrait of the sibling traits (D24). Done: "Split the keyed methods of
+  ConcurrentCache into KeyedCache"
+  (Ibf1612d5bfd262f62cdfdfb495425782a7afe1c98ec6522edbbcb67bbff12aaf).
+- [x] **4.10.** Implement `KeyedCache<Q>`, `SyncCache<Q>`, and
+  `AsyncCache<Q>` for every borrowed form `Q` of a cache's key (D24, API-2).
+  Done: "Accept borrowed key forms in the sibling cache traits"
+  (If0f4c5e8e78cc8a170af87fadd186f4b754bd1646cbf6f1de0880759eb4f5a1b).
 
 ## Revisions
 
@@ -114,3 +172,8 @@ documented in [ideas.md](ideas.md).
   `src/sys/madvise.rs` plus dual macOS and Windows backends selectable by
   submodule and feature flag).
 * 2026-12-29: added Phase 3 for multithreaded and async caches (D17–D20).
+* 2026-12-31: added steps 3.8 and 3.9 for single-flight range reads (D22).
+* 2026-12-31: added Phase 4 for borrowed keys in `0.2.0` (D23).
+* 2026-12-31: added steps 4.7 to 4.10 for borrowed forms of the key in the
+  sibling traits (D24). They follow the version bump of step 4.6 and are
+  part of `0.2.0`, which is not published yet.

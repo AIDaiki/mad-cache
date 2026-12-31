@@ -11,7 +11,8 @@ automatically under memory pressure.
 ## Features
 
 * **`HashCache` and `BTreeCache`.** Generic keys (`Eq + Hash` or `Ord`),
-  supporting borrowed lookups (`Borrow<Q>`). Values are `u8` slices (0-byte and
+  borrowed by every method (`Borrow<Q>`), so a `String`-keyed cache takes a
+  `&str` for inserts and lookups alike. Values are `u8` slices (0-byte and
   1-byte slices work cleanly without panicking; deciding whether a slice
   warrants `mmap`/`madvise` belongs to the caller).
 * **In-place insertion.** `insert_with` lets you construct a value directly in
@@ -25,16 +26,19 @@ automatically under memory pressure.
   `concurrent::BTreeCache`, and optional `concurrent::DashCache` (behind
   `--features dashmap`) keep only brief metadata operations under locks while
   all data production, copying, sentinel scanning, OS advising/unmapping,
-  waiting, and user callbacks run outside locks — preventing deadlocks on
-  recursive callbacks. Each cache supports both synchronous threads and
-  asynchronous tasks on the same instance (zero extra runtime dependencies)
-  and exposes mirror sibling traits (`SyncCache` / `blocking::Cache` and
-  `AsyncCache` / `asynchronous::Cache`) compatible with `bisync2`,
-  `async-generic`, `maybe-async`, and `maybe-async-cfg2`.
+  waiting, and user callbacks run outside locks. A callback can therefore look
+  up other keys in the same cache, as long as
+  [key dependencies form no cycle](#key-dependencies-must-not-form-a-cycle).
+  Each cache supports both synchronous threads and asynchronous tasks on the
+  same instance (zero extra runtime dependencies) and exposes mirror sibling
+  traits (`SyncCache` / `blocking::Cache` and `AsyncCache` /
+  `asynchronous::Cache`) compatible with `bisync2`, `async-generic`,
+  `maybe-async`, and `maybe-async-cfg2`.
 * **Subslice reads.** `get_range_into` and `get_range` copy any subslice into a
   caller buffer or `Vec<u8>`, touching and verifying only the backing pages
   covered by that range. Full-slice `get` and reusable-buffer `get_into` are
-  also provided.
+  also provided. The concurrent caches add `get_range_into_or_insert`, which
+  also produces a missing entry, once for all the callers waiting for it.
 * **Copy, then verify (`madvise` / `MEM_RESET`).** On Linux
   (`madvise(MADV_FREE)`), macOS (`madvise(MADV_FREE_REUSABLE)`), and Windows
   (`VirtualAlloc(MEM_RESET)`), the shared `src/sys/madvise.rs` backend copies
@@ -75,8 +79,10 @@ automatically under memory pressure.
 ```rust
 use mad_cache::{BTreeCache, HashCache, Limits, Policy};
 
-let mut cache = HashCache::new(Policy::Sieve(Limits::both(64 * 1024 * 1024, 1024)));
-cache.insert("chunk-0".to_string(), &[42u8; 8192]).unwrap();
+let policy = Policy::Sieve(Limits::both(64 * 1024 * 1024, 1024));
+let mut cache = HashCache::<String>::new(policy);
+// Keys are borrowed: the cache makes its own `String` from the `&str`.
+cache.insert("chunk-0", &[42u8; 8192]).unwrap();
 
 let mut buf = [0u8; 64];
 if cache.get_range_into("chunk-0", 4096, &mut buf).unwrap() {
@@ -84,7 +90,7 @@ if cache.get_range_into("chunk-0", 4096, &mut buf).unwrap() {
 }
 
 let mut ordered = BTreeCache::new(Policy::NoEviction);
-ordered.insert(1u64, b"hello").unwrap();
+ordered.insert(&1u64, b"hello").unwrap();
 assert_eq!(ordered.get(&1).as_deref(), Some(b"hello".as_slice()));
 ```
 
@@ -94,7 +100,7 @@ assert_eq!(ordered.get(&1).as_deref(), Some(b"hello".as_slice()));
 use mad_cache::{HashCache, Policy};
 use std::io::Read;
 
-let mut cache = HashCache::new(Policy::NoEviction);
+let mut cache = HashCache::<String>::new(Policy::NoEviction);
 cache
     .insert_with("block", 4096, |dst| {
         for (i, byte) in dst.iter_mut().enumerate() {
@@ -120,6 +126,11 @@ calling the initializer or evicting other keys. Otherwise, any necessary
 victims are evicted before allocation. An initializer error releases the
 mapping without installing partial data or restoring removed entries.
 
+All three methods borrow the key, like the lookups. The cache stores
+`key.to_owned()` with a new entry and keeps the key it already holds when it
+replaces one, so pass `&key`, or a `&str` for a `String` key. A cache keyed
+by `&'static str` takes `&"name"`.
+
 ### Typed values and slice-tailed structs
 
 Starting with 0.1.1, enable `typed` for typed caches. Add `zerocopy` with
@@ -127,7 +138,7 @@ Starting with 0.1.1, enable `typed` for typed caches. Add `zerocopy` with
 
 ```toml
 [dependencies]
-mad-cache = { version = "0.1.2", features = ["typed"] }
+mad-cache = { version = "0.2.0", features = ["typed"] }
 zerocopy = { version = "0.8.66", features = ["derive"] }
 ```
 
@@ -144,7 +155,7 @@ struct Frame {
 
 let mut cache = HashCache::<u64, Frame>::new(Policy::NoEviction);
 cache
-    .insert_with(1, 640 * 480, |frame| {
+    .insert_with(&1, 640 * 480, |frame| {
         frame.width = 640;
         frame.pixels.fill(0xff112233);
     })
@@ -162,8 +173,9 @@ let whole: Option<Box<Frame>> = cache.get(&1);
 `[T]`, counts and ranges refer to tail elements, not bytes. `get` returns
 an owned `Box` including the header, while `get_into` reuses a matching
 caller-owned destination. For a fixed-size `T`, omit `SplitAt` and the count:
-`cache.insert_with(key, |value| ...)` initializes one `T`, and `get` returns
+`cache.insert_with(&key, |value| ...)` initializes one `T`, and `get` returns
 `Option<T>`. `try_insert_with` supports fallible initialization in both cases.
+Keys are borrowed as in the byte caches.
 
 Values must accept every bit pattern and have no padding or drop glue. Sized
 values and tail elements must be nonzero-sized and aligned to at most 4 KiB.
@@ -178,14 +190,14 @@ Starting with 0.1.2, for multithreaded or mixed sync+async workloads, use
 `mad_cache::concurrent` instead of wrapping `HashCache` in a `Mutex`. All heavy
 work — producing multi-megabyte objects, copying and verifying discardable
 bytes, scanning sentinels, unmapping evicted entries, and running user
-callbacks — executes outside cache locks, so recursive cache lookups cannot
-deadlock:
+callbacks — executes outside cache locks, so a callback can look up other
+keys in the same cache:
 
 ```toml
 [dependencies]
 # `concurrent::HashCache` and `concurrent::BTreeCache` need no extra features.
 # Enable `dashmap` for sharded `concurrent::DashCache`:
-mad-cache = { version = "0.1.2", features = ["dashmap"] }
+mad-cache = { version = "0.2.0", features = ["dashmap"] }
 ```
 
 ```rust
@@ -204,7 +216,7 @@ let mut scratch = Vec::new();
 // 3) `alloc_buf` is called ONLY when the entry is already discardable, so
 //    callers can reuse buffers or avoid allocating on the produce/waiter path.
 let total = cache.get_or_try_insert_with_buf(
-    "archive.cab".to_string(),
+    "archive.cab",
     |alloc| {
         let mut buf = alloc.alloc(4096)?;
         buf.fill(7);
@@ -231,18 +243,76 @@ sibling traits (`SyncCache` / `blocking::Cache` and `AsyncCache` /
 * Direct `get`, `get_into`, `get_range`, `get_range_into`, `insert`,
   `insert_pinned`, and `try_insert_with`.
 
+All these methods borrow the key, in any of its borrowed forms: a cache with
+`String` keys takes a `&str` as well as a `&String`. A `get_or_*` hit needs
+no owned key, and a miss or an insert makes one to store. Generic code names
+the form that it passes in its bound: `C: SyncCache<str>` takes `&str`, and
+`C: SyncCache<String>` takes `&String`.
+
+The callbacks above always work on a whole entry. To take a small part out of
+a large one, such as one file of an unpacked solid archive, use a range read
+(`get_range_into_or_insert`, or `get_range_into_or_try_insert` for other error
+types). A hit copies and verifies only the pages of that range. A miss
+produces the entry once, however many callers wait for parts of it, and they
+all copy their parts before it becomes discardable:
+
+```rust
+use mad_cache::Policy;
+use mad_cache::concurrent::{HashCache, SyncCache};
+
+let cache = HashCache::<String>::new(Policy::NoEviction);
+let offset = 1_000_000;
+let mut file = [0u8; 4];
+cache
+    .get_range_into_or_insert("setup.rar", offset, &mut file, |alloc| {
+        // Runs only if the archive is not cached: unpack all of it.
+        let mut unpacked = alloc.alloc(4 << 20)?;
+        unpacked[offset..offset + 4].copy_from_slice(b"MZ\x90\0");
+        Ok(unpacked)
+    })
+    .unwrap();
+assert_eq!(&file, b"MZ\x90\0");
+```
+
 Concrete caches (`concurrent::HashCache`, `concurrent::BTreeCache`, and
 optional `concurrent::DashCache` enabled via `--features dashmap`) implement
 both `SyncCache` and `AsyncCache` on the same instance, and provide zero-cost
 `.blocking()` and `.asynchronous()` views for mixed sync+async pipelines. See
 [examples/recursive_archive.rs](examples/recursive_archive.rs) for a complete
-mixed async-download + sync-unpack nested archive example, and
+mixed async-download + sync-unpack nested archive example, which unpacks whole
+archives through the callbacks and takes single files out of them with range
+reads, and
 [examples/bisync2/main.rs](examples/bisync2/main.rs),
 [examples/maybe_async/main.rs](examples/maybe_async/main.rs),
 [examples/maybe_async_cfg2.rs](examples/maybe_async_cfg2.rs), or
 [examples/async_generic.rs](examples/async_generic.rs) for writing shared
 sync/async code with `bisync2`, `maybe-async`, `maybe-async-cfg2`, and
 `async-generic`.
+
+#### Key dependencies must not form a cycle
+
+The cache holds no lock of its own while your callbacks run, but waiting for
+another caller's result is still a dependency between keys. The `get_or_*`
+and `get_range_into_or_*` methods wait while another caller's `produce` for
+the same key is running, so that all callers share one result. Such waits can
+deadlock:
+
+* `produce` for key `A` that requests `A` again waits for itself.
+* If `produce` for `X` requests `Y` while another thread's `produce` for `Y`
+  requests `X`, each waits for the other.
+
+The cache does not detect such cycles: blocked threads stay blocked, and
+futures stay pending until one of them is dropped. Make sure that `produce`
+never waits, directly or through other keys, for its own key. Dependencies
+that only go one way are safe at any depth, as in
+[examples/recursive_archive.rs](examples/recursive_archive.rs), where a file
+needs its CAB, the CAB needs a floppy image, and the image needs a download.
+
+Only a running `produce` makes other callers wait, and only those methods
+wait for it. `get`, `get_into`, `get_range`, and `get_range_into` report a
+miss for a key that is still being produced. The module documentation in
+[src/concurrent.rs](src/concurrent.rs) covers the details, including what to
+watch for in async code.
 
 ## Oversubscribing RAM (256 GiB stress test)
 
@@ -282,7 +352,7 @@ the full measurements. For workloads with unbounded distinct keys, prefer
 
 ## Supported platforms
 
-`mad-cache` 0.1.2 supports the following backends:
+`mad-cache` 0.2.0 supports the following backends:
 * **Linux / Android:** `linux::madvise` (`MADV_FREE`), tested directly.
 * **macOS:** both `macos::madvise` (`MADV_FREE_REUSABLE`, default) and
   `macos::mach` (`mach_vm_purgable_control`, opt-in via `--features
@@ -306,7 +376,8 @@ cargo test
 
 ## Documentation
 
-* [CHANGELOG.md](CHANGELOG.md): release notes, including what's new in 0.1.2.
+* [CHANGELOG.md](CHANGELOG.md): release notes, including what's new in 0.2.0
+  and how to upgrade from 0.1.
 * [AGENTS.md](AGENTS.md): guide for contributors, both humans and AI agents.
 * [docs/ideas.md](docs/ideas.md): design decisions, open questions, and ideas.
 * [docs/plan.md](docs/plan.md): ordered development plan.
