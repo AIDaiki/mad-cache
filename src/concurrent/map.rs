@@ -37,7 +37,7 @@ use super::flight::{
     get_range_into_async, get_range_into_sync, get_range_sync, get_sync, run_async,
     run_range_async, run_range_sync, run_sync,
 };
-use super::traits::{AsyncCache, ConcurrentCache, SyncCache, asynchronous, blocking};
+use super::traits::{AsyncCache, ConcurrentCache, KeyedCache, SyncCache, asynchronous, blocking};
 use crate::evict::{Evictor, Handle, Policy, entry_cost};
 use crate::sys::sealed::{PinnedStorage, SharedStorage};
 use crate::sys::{Backend, DefaultBackend, OutOfBounds};
@@ -886,7 +886,7 @@ where
     }
 }
 
-impl<K, S, B> ConcurrentCache<K> for HashCache<K, S, B>
+impl<K, S, B> ConcurrentCache for HashCache<K, S, B>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
     S: BuildHasher + Send + Sync + 'static,
@@ -910,6 +910,17 @@ where
         HashCache::mapped_bytes(self)
     }
 
+    fn clear(&self) {
+        HashCache::clear(self);
+    }
+}
+
+impl<K, S, B> KeyedCache<K> for HashCache<K, S, B>
+where
+    K: Eq + Hash + Clone + Send + Sync + 'static,
+    S: BuildHasher + Send + Sync + 'static,
+    B: Backend + 'static,
+{
     fn contains_key(&self, key: &K) -> bool {
         HashCache::contains_key(self, key)
     }
@@ -920,10 +931,6 @@ where
 
     fn remove(&self, key: &K) -> bool {
         HashCache::remove(self, key)
-    }
-
-    fn clear(&self) {
-        HashCache::clear(self);
     }
 
     fn insert(&self, key: &K, data: &[u8]) -> io::Result<bool> {
@@ -1242,7 +1249,7 @@ where
     }
 }
 
-impl<K, B> ConcurrentCache<K> for BTreeCache<K, B>
+impl<K, B> ConcurrentCache for BTreeCache<K, B>
 where
     K: Ord + Clone + Send + Sync + 'static,
     B: Backend + 'static,
@@ -1265,6 +1272,16 @@ where
         BTreeCache::mapped_bytes(self)
     }
 
+    fn clear(&self) {
+        BTreeCache::clear(self);
+    }
+}
+
+impl<K, B> KeyedCache<K> for BTreeCache<K, B>
+where
+    K: Ord + Clone + Send + Sync + 'static,
+    B: Backend + 'static,
+{
     fn contains_key(&self, key: &K) -> bool {
         BTreeCache::contains_key(self, key)
     }
@@ -1275,10 +1292,6 @@ where
 
     fn remove(&self, key: &K) -> bool {
         BTreeCache::remove(self, key)
-    }
-
-    fn clear(&self) {
-        BTreeCache::clear(self);
     }
 
     fn insert(&self, key: &K, data: &[u8]) -> io::Result<bool> {

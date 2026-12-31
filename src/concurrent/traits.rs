@@ -14,7 +14,8 @@
 
 //! Sibling synchronous and asynchronous cache traits ([`SyncCache`] /
 //! [`blocking::Cache`] and [`AsyncCache`] / [`asynchronous::Cache`]) sharing
-//! non-waiting metadata and management operations via [`ConcurrentCache`].
+//! their operations that never wait via [`ConcurrentCache`] and
+//! [`KeyedCache`].
 //!
 //! Designed for mirror compatibility with `bisync2`, `async-generic`,
 //! `maybe-async`, and `maybe-async-cfg2`.
@@ -29,13 +30,13 @@ use std::sync::Arc;
 use super::flight::{AccessError, Allocator, CachedSlice, PinnedBuf, RangeError};
 use crate::{Backend, OutOfBounds, Policy};
 
-/// Common non-waiting metadata and management operations shared by both
-/// [`SyncCache`] and [`AsyncCache`].
+/// Cache-wide operations shared by [`SyncCache`] and [`AsyncCache`]: the
+/// ones that take no key and never wait.
 ///
 /// Defining these operations on a shared supertrait keeps calls such as
-/// `cache.len()`, `cache.remove(&k)`, and `cache.clear()` unambiguous even
-/// when both [`SyncCache`] and [`AsyncCache`] are in scope on an `Arc<C>`.
-pub trait ConcurrentCache<K>: Send + Sync {
+/// `cache.len()` and `cache.clear()` unambiguous even when both [`SyncCache`]
+/// and [`AsyncCache`] are in scope on an `Arc<C>`.
+pub trait ConcurrentCache: Send + Sync {
     /// Platform discardable-memory storage backend.
     type Backend: Backend + 'static;
 
@@ -56,6 +57,23 @@ pub trait ConcurrentCache<K>: Send + Sync {
     /// Returns the sum of OS-mapped discardable bytes across tracked entries.
     fn mapped_bytes(&self) -> usize;
 
+    /// Removes all entries and detaches any in-flight productions.
+    fn clear(&self);
+
+    /// Allocates a temporarily non-discardable OS mapping of `len` zeroed
+    /// bytes compatible with this cache's backend.
+    fn alloc_buf(&self, len: usize) -> io::Result<PinnedBuf<Self::Backend>> {
+        PinnedBuf::new(len)
+    }
+}
+
+/// Operations on one key that never wait, shared by [`SyncCache`] and
+/// [`AsyncCache`].
+///
+/// Like [`ConcurrentCache`], this shared supertrait keeps calls such as
+/// `cache.remove(&k)` unambiguous even when both [`SyncCache`] and
+/// [`AsyncCache`] are in scope on an `Arc<C>`.
+pub trait KeyedCache<K>: ConcurrentCache {
     /// Returns `true` if `key` currently has a sealed entry in metadata.
     fn contains_key(&self, key: &K) -> bool;
 
@@ -65,15 +83,6 @@ pub trait ConcurrentCache<K>: Send + Sync {
     /// Removes `key` from the cache (and detaches any in-flight production),
     /// returning `true` if a sealed entry was removed.
     fn remove(&self, key: &K) -> bool;
-
-    /// Removes all entries and detaches any in-flight productions.
-    fn clear(&self);
-
-    /// Allocates a temporarily non-discardable OS mapping of `len` zeroed
-    /// bytes compatible with this cache's backend.
-    fn alloc_buf(&self, len: usize) -> io::Result<PinnedBuf<Self::Backend>> {
-        PinnedBuf::new(len)
-    }
 
     /// Copies `data` into discardable memory under `key`, replacing any
     /// existing entry. All allocation and copying occur outside cache locks.
@@ -94,7 +103,7 @@ pub trait ConcurrentCache<K>: Send + Sync {
 /// orders, and return types modulo `async`/`.await`) so generic code can use
 /// `bisync2`, `async-generic`, `maybe-async`, or `maybe-async-cfg2` by
 /// swapping between [`blocking::Cache`] and [`asynchronous::Cache`].
-pub trait SyncCache<K>: ConcurrentCache<K> {
+pub trait SyncCache<K>: KeyedCache<K> {
     /// Builds a value directly into a [`PinnedBuf`] via `produce` and installs
     /// it under `key`, replacing any existing entry.
     fn try_insert_with<P>(&self, key: &K, produce: P) -> io::Result<bool>
@@ -311,7 +320,7 @@ pub trait SyncCache<K>: ConcurrentCache<K> {
 /// `async-generic`, `maybe-async`, or `maybe-async-cfg2` by swapping between
 /// [`asynchronous::Cache`] and [`blocking::Cache`]. Returned futures are
 /// `Send` for multithreaded executors such as Tokio.
-pub trait AsyncCache<K>: ConcurrentCache<K> {
+pub trait AsyncCache<K>: KeyedCache<K> {
     /// Builds a value asynchronously into a [`PinnedBuf`] via `produce` and
     /// installs it under `key`, replacing any existing entry.
     fn try_insert_with<P, PFut>(
@@ -518,8 +527,8 @@ pub mod blocking {
     use std::io;
     use std::ops::RangeBounds;
 
-    use super::ConcurrentCache;
     pub use super::SyncCache as Cache;
+    use super::{ConcurrentCache, KeyedCache};
     use crate::concurrent::flight::{AccessError, Allocator, CachedSlice, PinnedBuf, RangeError};
     use crate::{OutOfBounds, Policy};
 
@@ -539,7 +548,7 @@ pub mod blocking {
 
     impl<C> Copy for View<'_, C> {}
 
-    impl<K, C: ConcurrentCache<K>> ConcurrentCache<K> for View<'_, C> {
+    impl<C: ConcurrentCache> ConcurrentCache for View<'_, C> {
         type Backend = C::Backend;
 
         fn policy(&self) -> Policy {
@@ -558,6 +567,12 @@ pub mod blocking {
             self.0.mapped_bytes()
         }
 
+        fn clear(&self) {
+            self.0.clear();
+        }
+    }
+
+    impl<K, C: KeyedCache<K>> KeyedCache<K> for View<'_, C> {
         fn contains_key(&self, key: &K) -> bool {
             self.0.contains_key(key)
         }
@@ -568,10 +583,6 @@ pub mod blocking {
 
         fn remove(&self, key: &K) -> bool {
             self.0.remove(key)
-        }
-
-        fn clear(&self) {
-            self.0.clear();
         }
 
         fn insert(&self, key: &K, data: &[u8]) -> io::Result<bool> {
@@ -649,7 +660,7 @@ pub mod asynchronous {
     use std::ops::RangeBounds;
 
     pub use super::AsyncCache as Cache;
-    use super::ConcurrentCache;
+    use super::{ConcurrentCache, KeyedCache};
     use crate::concurrent::flight::{AccessError, Allocator, CachedSlice, PinnedBuf, RangeError};
     use crate::{OutOfBounds, Policy};
 
@@ -669,7 +680,7 @@ pub mod asynchronous {
 
     impl<C> Copy for View<'_, C> {}
 
-    impl<K, C: ConcurrentCache<K>> ConcurrentCache<K> for View<'_, C> {
+    impl<C: ConcurrentCache> ConcurrentCache for View<'_, C> {
         type Backend = C::Backend;
 
         fn policy(&self) -> Policy {
@@ -688,6 +699,12 @@ pub mod asynchronous {
             self.0.mapped_bytes()
         }
 
+        fn clear(&self) {
+            self.0.clear();
+        }
+    }
+
+    impl<K, C: KeyedCache<K>> KeyedCache<K> for View<'_, C> {
         fn contains_key(&self, key: &K) -> bool {
             self.0.contains_key(key)
         }
@@ -698,10 +715,6 @@ pub mod asynchronous {
 
         fn remove(&self, key: &K) -> bool {
             self.0.remove(key)
-        }
-
-        fn clear(&self) {
-            self.0.clear();
         }
 
         fn insert(&self, key: &K, data: &[u8]) -> io::Result<bool> {
@@ -784,7 +797,7 @@ pub mod asynchronous {
 
 macro_rules! delegate_concurrent_cache {
     ($($wrapper:tt)+) => {
-        impl<K, C: ConcurrentCache<K> + ?Sized> ConcurrentCache<K> for $($wrapper)+ {
+        impl<C: ConcurrentCache + ?Sized> ConcurrentCache for $($wrapper)+ {
             type Backend = C::Backend;
 
             fn policy(&self) -> Policy {
@@ -803,6 +816,16 @@ macro_rules! delegate_concurrent_cache {
                 (**self).mapped_bytes()
             }
 
+            fn clear(&self) {
+                (**self).clear();
+            }
+        }
+    };
+}
+
+macro_rules! delegate_keyed_cache {
+    ($($wrapper:tt)+) => {
+        impl<K, C: KeyedCache<K> + ?Sized> KeyedCache<K> for $($wrapper)+ {
             fn contains_key(&self, key: &K) -> bool {
                 (**self).contains_key(key)
             }
@@ -813,10 +836,6 @@ macro_rules! delegate_concurrent_cache {
 
             fn remove(&self, key: &K) -> bool {
                 (**self).remove(key)
-            }
-
-            fn clear(&self) {
-                (**self).clear();
             }
 
             fn insert(&self, key: &K, data: &[u8]) -> io::Result<bool> {
@@ -961,6 +980,8 @@ macro_rules! delegate_async_cache {
 
 delegate_concurrent_cache!(&C);
 delegate_concurrent_cache!(Arc<C>);
+delegate_keyed_cache!(&C);
+delegate_keyed_cache!(Arc<C>);
 delegate_sync_cache!(&C);
 delegate_sync_cache!(Arc<C>);
 delegate_async_cache!(&C);

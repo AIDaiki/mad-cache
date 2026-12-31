@@ -46,7 +46,7 @@ use super::flight::{
     get_range_into_async, get_range_into_sync, get_range_sync, get_sync, run_async,
     run_range_async, run_range_sync, run_sync,
 };
-use super::traits::{AsyncCache, ConcurrentCache, SyncCache, asynchronous, blocking};
+use super::traits::{AsyncCache, ConcurrentCache, KeyedCache, SyncCache, asynchronous, blocking};
 use crate::evict::{Evictor, Handle, Policy, entry_cost};
 use crate::sys::sealed::{PinnedStorage, SharedStorage};
 use crate::sys::{Backend, DefaultBackend, OutOfBounds};
@@ -768,7 +768,7 @@ where
     }
 }
 
-impl<K, S, B> ConcurrentCache<K> for DashCache<K, S, B>
+impl<K, S, B> ConcurrentCache for DashCache<K, S, B>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
     S: BuildHasher + Clone + Send + Sync + 'static,
@@ -792,6 +792,17 @@ where
         DashCache::mapped_bytes(self)
     }
 
+    fn clear(&self) {
+        DashCache::clear(self);
+    }
+}
+
+impl<K, S, B> KeyedCache<K> for DashCache<K, S, B>
+where
+    K: Eq + Hash + Clone + Send + Sync + 'static,
+    S: BuildHasher + Clone + Send + Sync + 'static,
+    B: Backend + 'static,
+{
     fn contains_key(&self, key: &K) -> bool {
         DashCache::contains_key(self, key)
     }
@@ -802,10 +813,6 @@ where
 
     fn remove(&self, key: &K) -> bool {
         DashCache::remove(self, key)
-    }
-
-    fn clear(&self) {
-        DashCache::clear(self);
     }
 
     fn insert(&self, key: &K, data: &[u8]) -> io::Result<bool> {

@@ -15,13 +15,20 @@ unchanged with a different meaning: a cache whose key type is inferred from
   A hit no longer needs an owned key, and a miss clones the key to store it.
   The provided methods of `AsyncCache` no longer require `K: Send`.
 * **Breaking:** `insert`, `insert_pinned`, and `try_insert_with` of the
-  concurrent caches borrow the key as well. The `ConcurrentCache`,
-  `SyncCache`, and `AsyncCache` traits take `&K`. The inherent `insert` and
-  `insert_pinned` of `concurrent::HashCache`, `concurrent::BTreeCache`, and
-  `concurrent::DashCache` take `&Q` with `Q: ToOwned<Owned = K>`, so a
-  `String`-keyed cache accepts `cache.insert("name", data)`. The cache stores
-  its own copy of the key. The asynchronous `try_insert_with` requires
-  `K: Sync` instead of `K: Send`.
+  concurrent caches borrow the key as well. The traits take `&K`. The
+  inherent `insert` and `insert_pinned` of `concurrent::HashCache`,
+  `concurrent::BTreeCache`, and `concurrent::DashCache` take `&Q` with
+  `Q: ToOwned<Owned = K>`, so a `String`-keyed cache accepts
+  `cache.insert("name", data)`. The cache stores its own copy of the key.
+  The asynchronous `try_insert_with` requires `K: Sync` instead of
+  `K: Send`.
+* **Breaking:** `concurrent::ConcurrentCache` keeps only the operations that
+  take no key (`policy`, `len`, `is_empty`, `logical_bytes`, `mapped_bytes`,
+  `clear`, `alloc_buf`, and the `Backend` type) and no longer has a type
+  parameter. `contains_key`, `slice_len`, `remove`, `insert`, and
+  `insert_pinned` moved to the new `concurrent::KeyedCache`, which `SyncCache`
+  and `AsyncCache` now build on. Bounds on the sibling traits need no change.
+  Import `KeyedCache` to call the moved methods on a view or an `Arc`.
 * **Breaking:** `insert`, `insert_with`, and `try_insert_with` of `HashCache`
   and `BTreeCache` take the key as `&Q` with `K: Borrow<Q>` and
   `Q: ToOwned<Owned = K>`, as the lookups take `&Q`. Pass `&key`, or a `&str`

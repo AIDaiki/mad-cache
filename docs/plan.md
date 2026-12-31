@@ -152,10 +152,12 @@ documented in [ideas.md](ideas.md).
   the public API (D24). Done: "Look up entries by borrowed key forms in the
   concurrent engine"
   (If9653697e9e389d5c37bbba7c9005162408bbf464c5339768af580f7c856f71a).
-- [ ] **4.9.** Split `ConcurrentCache`: keep the operations that take no key
+- [x] **4.9.** Split `ConcurrentCache`: keep the operations that take no key
   and drop its type parameter, and move `contains_key`, `slice_len`,
   `remove`, `insert`, and `insert_pinned` to `KeyedCache`, the new common
-  supertrait of the sibling traits (D24).
+  supertrait of the sibling traits (D24). Done: "Split the keyed methods of
+  ConcurrentCache into KeyedCache"
+  (Ibf1612d5bfd262f62cdfdfb495425782a7afe1c98ec6522edbbcb67bbff12aaf).
 - [ ] **4.10.** Implement `KeyedCache<Q>`, `SyncCache<Q>`, and
   `AsyncCache<Q>` for every borrowed form `Q` of a cache's key (D24, API-2).
 

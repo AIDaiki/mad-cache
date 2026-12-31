@@ -116,7 +116,7 @@ mod traits;
 pub use dash::DashCache;
 pub use flight::{AccessError, Allocator, CachedSlice, PinnedBuf, RangeError};
 pub use map::{BTreeCache, HashCache};
-pub use traits::{AsyncCache, ConcurrentCache, SyncCache, asynchronous, blocking};
+pub use traits::{AsyncCache, ConcurrentCache, KeyedCache, SyncCache, asynchronous, blocking};
 
 #[cfg(test)]
 mod tests {
@@ -1310,6 +1310,55 @@ mod tests {
         assert_eq!(sync.get(&key).as_deref(), Some(b"z".as_slice()));
         assert_eq!(CLONES.load(Ordering::SeqCst), 3);
         counted.check_invariants();
+    }
+
+    #[test]
+    fn cache_wide_and_keyed_operations_come_from_two_shared_supertraits() {
+        // Cache-wide operations need no key type...
+        fn usage<C: ConcurrentCache>(cache: &C) -> (usize, usize, bool) {
+            (cache.len(), cache.logical_bytes(), cache.is_empty())
+        }
+
+        // ...and a bound on either sibling trait brings both supertraits.
+        fn refill<C: blocking::Cache<u32>>(cache: &C, key: &u32) -> io::Result<usize> {
+            cache.remove(key);
+            cache.insert_pinned(key, cache.alloc_buf(4)?)?;
+            Ok(cache.slice_len(key).unwrap_or(0) + cache.len())
+        }
+
+        async fn refill_async<C: asynchronous::Cache<u32>>(
+            cache: &C,
+            key: &u32,
+        ) -> io::Result<usize> {
+            cache.remove(key);
+            cache.insert_pinned(key, cache.alloc_buf(4)?)?;
+            Ok(cache.slice_len(key).unwrap_or(0) + cache.len())
+        }
+
+        // With both sibling traits in scope, an `Arc` resolves these calls to
+        // the shared supertraits instead of finding them ambiguous.
+        let cache = Arc::new(HashCache::<u32>::new(Policy::Sieve(Limits::entries(4))));
+        assert!(cache.insert(&1, b"one").unwrap());
+        assert!(cache.contains_key(&1));
+        assert_eq!(cache.slice_len(&1), Some(3));
+        assert_eq!(usage(&cache), (1, 3, false));
+        assert_eq!(usage(&&*cache), (1, 3, false));
+        assert_eq!(usage(&cache.blocking()), (1, 3, false));
+        assert_eq!(usage(&cache.asynchronous()), (1, 3, false));
+
+        assert_eq!(refill(&cache, &2).unwrap(), 4 + 2);
+        let refilled = block_on(refill_async(&cache.asynchronous(), &3));
+        assert_eq!(refilled.unwrap(), 4 + 3);
+        assert!(cache.remove(&1));
+        assert_eq!(usage(&cache), (2, 8, false));
+        cache.clear();
+        assert_eq!(usage(&cache), (0, 0, true));
+        cache.check_invariants();
+
+        let tree = BTreeCache::<u32>::new(Policy::NoEviction);
+        assert_eq!(refill(&tree.blocking(), &7).unwrap(), 4 + 1);
+        assert_eq!(usage(&tree), (1, 4, false));
+        tree.check_invariants();
     }
 
     #[test]
