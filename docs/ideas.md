@@ -251,6 +251,18 @@ planned in [plan.md](plan.md).
   between hash and ordered maps (API-2). A caller that could have given its
   key away pays for one key copy per stored entry, next to mapping and
   filling that entry.
+* **D24.** The sibling traits accept the key in any borrowed form as well
+  ([research/borrowed-keys.md](research/borrowed-keys.md), API-2). Their type
+  parameter becomes the type that the methods borrow as the key, and it may
+  be unsized: a cache keyed by `K` implements `KeyedCache<Q>`,
+  `SyncCache<Q>`, and `AsyncCache<Q>` for every `Q` with `K: Borrow<Q>` and
+  `Q: ToOwned<Owned = K>`, `K` included. `C: SyncCache<String>` keeps its
+  meaning, `C: SyncCache<str>` asks for `&str` keys, and the bounds on `Q`,
+  which differ between hash and ordered maps, stay in the implementations.
+  Methods that take no key would leave `Q` undetermined, so
+  `ConcurrentCache` keeps only those and loses its type parameter, and the
+  per-key methods that never wait move to `KeyedCache<Q>`, the new common
+  supertrait of the sibling traits.
 
 ## Open questions
 
@@ -263,11 +275,8 @@ planned in [plan.md](plan.md).
   can be added without breaking callers.
 * **API-2. Borrowed forms of the key in the sibling traits.** `SyncCache<K>`
   and `AsyncCache<K>` take `&K` (D23), so a cache keyed by `String` cannot be
-  queried through them with a `&str`. Accepting `&Q` needs a way to state
-  per-map bounds on `Q` (`Hash + Eq` or `Ord`) in a trait, such as a `Q`
-  parameter on the traits after the methods of `ConcurrentCache` that take
-  no key are split off
-  ([research/borrowed-keys.md](research/borrowed-keys.md)).
+  queried through them with a `&str`. D24 decides how to accept `&Q`, and
+  plan steps 4.8 to 4.10 implement it.
 
 ## Implemented
 

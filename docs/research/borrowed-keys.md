@@ -1,7 +1,7 @@
 # Borrowed Keys Research
 
-Research behind decision D23 in [../ideas.md](../ideas.md), conducted on
-2026-12-31 for `mad-cache` `0.2.0`.
+Research behind decisions D23 and D24 in [../ideas.md](../ideas.md),
+conducted on 2026-12-31 for `mad-cache` `0.2.0`.
 
 ## Problem
 
@@ -75,11 +75,9 @@ bound. A probe with this signature showed how it behaves at call sites:
 
 The sibling traits `SyncCache<K>` and `AsyncCache<K>` take `&K` instead, as
 their lookups do. `Q` needs `Hash + Eq` in the hash caches and `Ord` in the
-ordered one, and a trait method can state only one set of bounds. A `Q`
-parameter on the traits could express both, but `ConcurrentCache` mixes
-methods that take a key with methods that do not, and nothing would determine
-`Q` in a call such as `cache.len()`. The traits would have to be split first.
-Idea API-2 in [../ideas.md](../ideas.md) keeps the question open.
+ordered one, and a trait method can state only one set of bounds.
+[Borrowed forms in the sibling traits](#borrowed-forms-in-the-sibling-traits)
+returns to this.
 
 ## Costs
 
@@ -96,3 +94,69 @@ Idea API-2 in [../ideas.md](../ideas.md) keeps the question open.
   `K: Send + Sync`, so this changes nothing for them. The provided methods
   of `AsyncCache` lose their `K: Send` bound, except `try_insert_with`,
   which needs `K: Sync` in its place.
+
+## Borrowed forms in the sibling traits
+
+D23 left the sibling traits with `&K`. A cache keyed by `String` takes a
+`&str` through its inherent methods, but only a `&String` through a view, an
+`Arc`, or generic code over `SyncCache<String>` (idea API-2). A trait method
+cannot take `&Q` the way an inherent method does: `Q` needs `Hash + Eq` in
+the hash caches and `Ord` in the ordered one, and a trait method states one
+set of bounds for every implementation.
+
+1. **Require `Hash + Eq + Ord` of every `Q`.** One set of bounds, but keys
+   that are only hashable or only ordered could no longer be used through
+   the traits at all.
+2. **Separate traits for hashed and for ordered caches**, each with its own
+   bounds on a method-level `Q`. Generic code names no `Q`, but it has to
+   pick a kind of cache, and every sibling trait, alias, and view exists
+   twice.
+3. **Make the trait parameter the borrowed form.** Since D23 the traits use
+   their type parameter only behind a reference, so it need not be the key
+   type of the cache, and it need not be sized. A cache keyed by `K`
+   implements `SyncCache<Q>` for every `Q` with `K: Borrow<Q>` and
+   `Q: ToOwned<Owned = K>`, which includes `K` itself. The bounds on `Q`
+   belong to each implementation, where they are free to differ.
+
+**Decision (D24):** Option 3. Code that is written against the traits today
+needs no change: `C: SyncCache<String>` still means that the methods take
+`&String`. `C: SyncCache<str>` asks for `&str`, and a view or an `Arc` of a
+concrete cache takes either without naming anything.
+
+A cache then implements each trait once for every `Q`, and a method that
+takes no key, such as `len`, would leave `Q` undetermined when it is called
+on a concrete cache. So the traits are split by whether a method takes a
+key:
+
+* `ConcurrentCache` keeps the cache-wide operations (`policy`, `len`,
+  `is_empty`, `logical_bytes`, `mapped_bytes`, `clear`, `alloc_buf`, and the
+  `Backend` type) and loses its type parameter.
+* `KeyedCache<Q>` takes over the operations on one key that never wait
+  (`contains_key`, `slice_len`, `remove`, `insert`, and `insert_pinned`). It
+  is the common supertrait of `SyncCache<Q>` and `AsyncCache<Q>`, as
+  `ConcurrentCache` was, so that these calls stay unambiguous where both
+  sibling traits are in scope.
+
+A probe with these traits and two toy caches confirmed the call sites:
+
+* Existing bounds compile unchanged, and a function can ask for several
+  forms at once (`C: SyncCache<String> + SyncCache<str>`): the argument
+  picks the form.
+* `C::Backend` stays unambiguous, because it comes from the one trait
+  without a parameter.
+* Integer literals still resolve (`view.get(&1)` for `u32` keys), and keys
+  that are only `Hash + Eq` or only `Ord` work with their own kind of cache.
+* The futures of the async trait are `Send` for every `Q: Sync`.
+
+Costs:
+
+* **An import.** Code that calls `insert`, `remove`, `contains_key`, and the
+  like through the traits on a concrete receiver imports `KeyedCache` where
+  it imported `ConcurrentCache`.
+* **`ToOwned` for lookups, too.** One implementation per `Q` covers a whole
+  trait, so a form that cannot make a key, such as `&str` for `Arc<str>`
+  keys, is not accepted even by `get`. Such a cache takes `&K` through the
+  traits, as before.
+* **Less to infer from.** The key type no longer fixes the argument type, so
+  `view.get(&"name".into())` needs a type, where `view.get("name")` now
+  works.

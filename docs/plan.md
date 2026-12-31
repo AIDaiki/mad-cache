@@ -143,6 +143,19 @@ documented in [ideas.md](ideas.md).
 - [x] **4.6.** Release the breaking changes as `0.2.0`: crate version,
   `CHANGELOG.md`, and `README.md`. Done: "Bump mad-cache to 0.2.0"
   (I8c8ac4487cc097d04d2bf6042c05bfb3085299cf44dffefad3ca503878192b96).
+- [x] **4.7.** Document the decision to accept borrowed forms of the key in
+  the sibling traits, and the split of `ConcurrentCache` that it needs (D24,
+  API-2). Done: "Document borrowed key forms in the sibling traits"
+  (I954c61518fc05d60d3f71bc3a6102a81feff500363f264d6b78b075464967dba).
+- [ ] **4.8.** Look entries up by any borrowed form of the key inside the
+  concurrent engine (`MapBackend` and the map adapters), with no change to
+  the public API (D24).
+- [ ] **4.9.** Split `ConcurrentCache`: keep the operations that take no key
+  and drop its type parameter, and move `contains_key`, `slice_len`,
+  `remove`, `insert`, and `insert_pinned` to `KeyedCache`, the new common
+  supertrait of the sibling traits (D24).
+- [ ] **4.10.** Implement `KeyedCache<Q>`, `SyncCache<Q>`, and
+  `AsyncCache<Q>` for every borrowed form `Q` of a cache's key (D24, API-2).
 
 ## Revisions
 
@@ -155,3 +168,6 @@ documented in [ideas.md](ideas.md).
 * 2026-12-29: added Phase 3 for multithreaded and async caches (D17–D20).
 * 2026-12-31: added steps 3.8 and 3.9 for single-flight range reads (D22).
 * 2026-12-31: added Phase 4 for borrowed keys in `0.2.0` (D23).
+* 2026-12-31: added steps 4.7 to 4.10 for borrowed forms of the key in the
+  sibling traits (D24). They follow the version bump of step 4.6 and are
+  part of `0.2.0`, which is not published yet.
