@@ -115,6 +115,26 @@ documented in [ideas.md](ideas.md).
   by range in the recursive archive example"
   (Iaf61af45afcc1073440010dc5cbc597e833cd0efebd053a727c5177341f3829b).
 
+## Phase 4: Borrowed keys (`0.2.0`)
+
+- [x] **4.1.** Document the decision to borrow the key in every method, the
+  research behind it (`docs/research/borrowed-keys.md`), and the Phase 4
+  plan (D23). Done: "Document borrowed keys for 0.2.0 and the Phase 4 plan"
+  (Id94ad47ad00ecc42ececea31d7d41c0d0b96a113cc21f350a722474a3464823a).
+- [ ] **4.2.** Borrow the key (`&K`) in the single-flight methods of the
+  concurrent caches: `get_or_try_insert_with_buf` and the `get_or_*` helpers
+  of both sibling traits (D23).
+- [ ] **4.3.** Borrow the key in `insert`, `insert_pinned`, and
+  `try_insert_with` of the concurrent caches: `&K` in the traits and `&Q` in
+  the inherent methods (D23).
+- [ ] **4.4.** Borrow the key (`&Q`) in `insert`, `insert_with`, and
+  `try_insert_with` of `HashCache` and `BTreeCache`, storing the old key
+  again when an entry is replaced (D23).
+- [ ] **4.5.** Borrow the key (`&Q`) in `insert`, `insert_with`, and
+  `try_insert_with` of the `typed` caches (D23).
+- [ ] **4.6.** Release the breaking changes as `0.2.0`: crate version,
+  `CHANGELOG.md`, and `README.md`.
+
 ## Revisions
 
 * 2026-12-23: initial plan created for `mad-cache` `0.1.0`.
@@ -125,3 +145,4 @@ documented in [ideas.md](ideas.md).
   submodule and feature flag).
 * 2026-12-29: added Phase 3 for multithreaded and async caches (D17–D20).
 * 2026-12-31: added steps 3.8 and 3.9 for single-flight range reads (D22).
+* 2026-12-31: added Phase 4 for borrowed keys in `0.2.0` (D23).

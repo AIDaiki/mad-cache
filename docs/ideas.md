@@ -235,6 +235,23 @@ planned in [plan.md](plan.md).
   partial copy. The key is borrowed, as in `get_range_into`, so that a hit
   clones nothing.
 
+### API conventions
+
+* **D23.** From `0.2.0` on, every method that takes a key borrows it
+  ([research/borrowed-keys.md](research/borrowed-keys.md)). Through `0.1.2`
+  only pure lookups and the range reads of D22 did, while `insert*` and the
+  single-flight `get_or_*` methods took `K` by value, so a `get_or_*` hit,
+  the common case for a cache, needed an owned key only to drop it. Now a
+  method never takes a key away from its caller, and the cache makes its own
+  copy of the key when it stores an entry. Inherent methods take `&Q` with
+  `K: Borrow<Q>`, plus `Q: ToOwned<Owned = K>` where the key may be stored,
+  so that `cache.insert("name", data)` works for `String` keys. The byte
+  caches store the old key again when they replace an entry. The sibling
+  traits take `&K`, as their lookups do, because the bounds on `Q` differ
+  between hash and ordered maps (API-2). A caller that could have given its
+  key away pays for one key copy per stored entry, next to mapping and
+  filling that entry.
+
 ## Open questions
 
 (None currently.)
@@ -244,6 +261,13 @@ planned in [plan.md](plan.md).
 * **EVICT-1. Additional policies if needed (post-`0.1.0`).** Because `Policy`
   is `#[non_exhaustive]`, policies such as S3-FIFO or logical-byte accounting
   can be added without breaking callers.
+* **API-2. Borrowed forms of the key in the sibling traits.** `SyncCache<K>`
+  and `AsyncCache<K>` take `&K` (D23), so a cache keyed by `String` cannot be
+  queried through them with a `&str`. Accepting `&Q` needs a way to state
+  per-map bounds on `Q` (`Hash + Eq` or `Ord`) in a trait, such as a `Q`
+  parameter on the traits after the methods of `ConcurrentCache` that take
+  no key are split off
+  ([research/borrowed-keys.md](research/borrowed-keys.md)).
 
 ## Implemented
 
